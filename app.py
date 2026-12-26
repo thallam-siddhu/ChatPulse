@@ -289,80 +289,79 @@ init_db()
 # -------------------------------------------------------------
 # Real Email OTP Sender
 # -------------------------------------------------------------
-def send_real_email_otp(recipient_email, otp_code, custom_cfg=None):
-    cfg = custom_cfg or get_smtp_config()
 
-    if not cfg.get('is_configured'):
-        err = "SMTP is not configured yet. Please configure your sender email credentials in Email SMTP Setup."
+def send_real_email_otp(recipient_email, otp_code, custom_cfg=None):
+    import urllib.request
+    import urllib.error
+
+    api_key = os.environ.get('RESEND_API_KEY', '').strip()
+    from_email = os.environ.get(
+        'RESEND_FROM_EMAIL',
+        'ChatPulse <onboarding@resend.dev>'
+    ).strip()
+
+    if not api_key:
+        err = "Resend API key is missing. Configure RESEND_API_KEY in Render."
         print(f"[EMAIL BLOCKED] {err}")
         return False, err
 
-    try:
-        msg = MIMEMultipart('alternative')
-        msg['Subject'] = f"{otp_code} is your ChatPulse verification code"
-        msg['From'] = f"ChatPulse <{cfg['email']}>"
-        msg['To'] = recipient_email
-
-        html = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8">
-            <style>
-                body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f1f5f9; margin: 0; padding: 24px; }}
-                .card {{ max-width: 480px; margin: 0 auto; background: #ffffff; border-radius: 16px; padding: 32px; border: 1px solid #e2e8f0; box-shadow: 0 4px 12px rgba(0,0,0,0.05); }}
-                .brand {{ text-align: center; margin-bottom: 24px; }}
-                .brand h1 {{ color: #0d9488; margin: 0; font-size: 26px; }}
-                .brand p {{ color: #64748b; font-size: 14px; margin-top: 4px; }}
-                .otp-box {{ background: #f0fdfa; border: 2px dashed #0d9488; border-radius: 12px; text-align: center; padding: 20px; margin: 24px 0; }}
-                .otp-number {{ font-size: 36px; font-weight: 800; letter-spacing: 8px; color: #0f766e; font-family: monospace; }}
-                .notice {{ font-size: 13px; color: #64748b; text-align: center; line-height: 1.5; }}
-                .footer {{ text-align: center; font-size: 11px; color: #94a3b8; margin-top: 24px; }}
-            </style>
-        </head>
-        <body>
-            <div class="card">
-                <div class="brand">
-                    <h1>💬 ChatPulse</h1>
-                    <p>Real-time Chats, Voice & Video Calls</p>
-                </div>
-                <p style="font-size: 15px; color: #334155; text-align: center;">Here is your single-use verification code to sign in to your ChatPulse account:</p>
-                <div class="otp-box">
-                    <div class="otp-number">{otp_code}</div>
-                </div>
-                <p class="notice">
-                    This code is valid for <b>5 minutes</b>.<br>
-                    If you did not request this code, you can safely ignore this email.
-                </p>
-                <div class="footer">
-                    © {datetime.now().year} ChatPulse. All rights reserved.
-                </div>
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <body style="font-family:Arial,sans-serif;background:#f1f5f9;padding:24px;">
+        <div style="max-width:480px;margin:auto;background:white;
+                    padding:32px;border-radius:16px;text-align:center;">
+            <h1 style="color:#0d9488;">💬 ChatPulse</h1>
+            <p>Your ChatPulse verification code is:</p>
+            <div style="background:#f0fdfa;padding:20px;
+                        border:2px dashed #0d9488;border-radius:12px;">
+                <h1 style="letter-spacing:8px;color:#0f766e;">
+                    {otp_code}
+                </h1>
             </div>
-        </body>
-        </html>
-        """
+            <p>This code is valid for 5 minutes.</p>
+            <p style="color:#64748b;">If you did not request this code,
+            you can ignore this email.</p>
+            <small>© {datetime.now().year} ChatPulse</small>
+        </div>
+    </body>
+    </html>
+    """
 
-        msg.attach(MIMEText(html, 'html'))
+    payload = {
+        "from": from_email,
+        "to": [recipient_email],
+        "subject": f"{otp_code} is your ChatPulse verification code",
+        "html": html
+    }
 
-        if cfg['use_ssl'] or cfg['port'] == 465:
-            server = smtplib.SMTP_SSL(cfg['server'], cfg['port'], timeout=12)
-        else:
-            server = smtplib.SMTP(cfg['server'], cfg['port'], timeout=12)
-            server.starttls()
+    try:
+        data = json.dumps(payload).encode("utf-8")
 
-        server.login(cfg['email'], cfg['password'])
-        server.sendmail(cfg['email'], recipient_email, msg.as_string())
-        server.quit()
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=data,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json"
+            },
+            method="POST"
+        )
 
-        print(f"[EMAIL SUCCESS] Verification code sent to {recipient_email}")
+        with urllib.request.urlopen(req, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+        print(f"[EMAIL SUCCESS] Resend email ID: {result.get('id')}")
         return True, None
 
-    except smtplib.SMTPAuthenticationError as e:
-        err = f"SMTP Authentication failed. For Gmail, use a 16-character 'App Password' (not your normal password): {e}"
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode("utf-8", errors="replace")
+        err = f"Resend API error ({e.code}): {error_body}"
         print(f"[EMAIL ERROR] {err}")
         return False, err
+
     except Exception as e:
-        err = f"Failed to send email via SMTP ({cfg['server']}:{cfg['port']}): {e}"
+        err = f"Failed to send email via Resend: {e}"
         print(f"[EMAIL ERROR] {err}")
         return False, err
 
