@@ -286,24 +286,23 @@ def init_db():
 
 init_db()
 
+
 # -------------------------------------------------------------
-# Real Email OTP Sender
+# Real Email OTP Sender - Brevo API
 # -------------------------------------------------------------
 
 def send_real_email_otp(recipient_email, otp_code, custom_cfg=None):
     import urllib.request
     import urllib.error
 
-    api_key = os.environ.get('RESEND_API_KEY', '').strip()
-    from_email = os.environ.get(
-        'RESEND_FROM_EMAIL',
-        'ChatPulse <onboarding@resend.dev>'
-    ).strip()
+    api_key = os.environ.get('BREVO_API_KEY', '').strip()
 
     if not api_key:
-        err = "Resend API key is missing. Configure RESEND_API_KEY in Render."
+        err = "Brevo API key is missing. Configure BREVO_API_KEY in Render."
         print(f"[EMAIL BLOCKED] {err}")
         return False, err
+
+    from_email = "tsdigital.platform@gmail.com"
 
     html = f"""
     <!DOCTYPE html>
@@ -320,8 +319,10 @@ def send_real_email_otp(recipient_email, otp_code, custom_cfg=None):
                 </h1>
             </div>
             <p>This code is valid for 5 minutes.</p>
-            <p style="color:#64748b;">If you did not request this code,
-            you can ignore this email.</p>
+            <p style="color:#64748b;">
+                If you did not request this code,
+                you can ignore this email.
+            </p>
             <small>© {datetime.now().year} ChatPulse</small>
         </div>
     </body>
@@ -329,20 +330,27 @@ def send_real_email_otp(recipient_email, otp_code, custom_cfg=None):
     """
 
     payload = {
-        "from": from_email,
-        "to": [recipient_email],
+        "sender": {
+            "name": "ChatPulse",
+            "email": from_email
+        },
+        "to": [
+            {
+                "email": recipient_email
+            }
+        ],
         "subject": f"{otp_code} is your ChatPulse verification code",
-        "html": html
+        "htmlContent": html
     }
 
     try:
         data = json.dumps(payload).encode("utf-8")
 
         req = urllib.request.Request(
-            "https://api.resend.com/emails",
+            "https://api.brevo.com/v3/smtp/email",
             data=data,
             headers={
-                "Authorization": f"Bearer {api_key}",
+                "api-key": api_key,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "User-Agent": "ChatPulse/1.0"
@@ -353,100 +361,164 @@ def send_real_email_otp(recipient_email, otp_code, custom_cfg=None):
         with urllib.request.urlopen(req, timeout=20) as response:
             result = json.loads(response.read().decode("utf-8"))
 
-        print(f"[EMAIL SUCCESS] Resend email ID: {result.get('id')}")
+        print(
+            f"[EMAIL SUCCESS] Brevo message ID: "
+            f"{result.get('messageId')}"
+        )
         return True, None
 
     except urllib.error.HTTPError as e:
         error_body = e.read().decode("utf-8", errors="replace")
-        err = f"Resend API error ({e.code}): {error_body}"
+        err = f"Brevo API error ({e.code}): {error_body}"
         print(f"[EMAIL ERROR] {err}")
         return False, err
 
     except Exception as e:
-        err = f"Failed to send email via Resend: {e}"
+        err = f"Failed to send email via Brevo: {e}"
         print(f"[EMAIL ERROR] {err}")
         return False, err
+
 
 def get_chat_id(u1, u2):
     return "_".join(sorted([u1, u2]))
 
+
 def get_block_flags(conn, user_id, other_id):
     if not user_id or not other_id:
         return False, False
+
     b1 = conn.execute(
         'SELECT 1 FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?',
         (user_id, other_id)
     ).fetchone()
+
     b2 = conn.execute(
         'SELECT 1 FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?',
         (other_id, user_id)
     ).fetchone()
+
     return bool(b1), bool(b2)
+
 
 def get_connection_status(conn, user_id, other_id):
     if not user_id or not other_id:
         return 'none'
+
     if user_id == other_id:
         return 'self'
+
     req = conn.execute('''
         SELECT status, sender_id FROM connect_requests
-        WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)
+        WHERE (sender_id = ? AND receiver_id = ?)
+        OR (sender_id = ? AND receiver_id = ?)
     ''', (user_id, other_id, other_id, user_id)).fetchone()
+
     return req['status'] if req else 'none'
+
 
 def can_communicate(conn, sender_id, receiver_id):
     if not sender_id or not receiver_id or sender_id == receiver_id:
         return False, 'Invalid recipient.'
-    blocked_by_sender, blocked_by_receiver = get_block_flags(conn, sender_id, receiver_id)
+
+    blocked_by_sender, blocked_by_receiver = get_block_flags(
+        conn, sender_id, receiver_id
+    )
+
     if blocked_by_sender:
         return False, 'You have blocked this user. Unblock them in Settings to continue.'
+
     if blocked_by_receiver:
         return False, 'You cannot message or call this user.'
 
-    receiver = conn.execute('SELECT is_private FROM users WHERE id = ?', (receiver_id,)).fetchone()
+    receiver = conn.execute(
+        'SELECT is_private FROM users WHERE id = ?',
+        (receiver_id,)
+    ).fetchone()
+
     if not receiver:
         return False, 'Recipient not found.'
 
     if receiver['is_private']:
         status = get_connection_status(conn, sender_id, receiver_id)
+
         if status != 'accepted':
             return False, 'This account is private. Send a message request and wait for acceptance before messaging or calling.'
 
     return True, None
 
+
 def get_communicated_users(conn, user_id):
     rows = conn.execute('''
-        SELECT DISTINCT u.id, u.email, u.username, u.name, u.avatar, u.about, u.is_private, u.status, u.is_online
+        SELECT DISTINCT u.id, u.email, u.username, u.name, u.avatar,
+        u.about, u.is_private, u.status, u.is_online
         FROM users u
         WHERE u.id != ? AND (
-            u.id IN (SELECT receiver_id FROM messages WHERE sender_id = ? AND group_id IS NULL AND is_unsent = 0 AND deleted_by_sender = 0)
-            OR u.id IN (SELECT sender_id FROM messages WHERE receiver_id = ? AND group_id IS NULL AND is_unsent = 0 AND deleted_by_receiver = 0)
-            OR u.id IN (SELECT receiver_id FROM connect_requests WHERE sender_id = ? AND status = 'accepted')
-            OR u.id IN (SELECT sender_id FROM connect_requests WHERE receiver_id = ? AND status = 'accepted')
+            u.id IN (
+                SELECT receiver_id FROM messages
+                WHERE sender_id = ? AND group_id IS NULL
+                AND is_unsent = 0 AND deleted_by_sender = 0
+            )
+            OR u.id IN (
+                SELECT sender_id FROM messages
+                WHERE receiver_id = ? AND group_id IS NULL
+                AND is_unsent = 0 AND deleted_by_receiver = 0
+            )
+            OR u.id IN (
+                SELECT receiver_id FROM connect_requests
+                WHERE sender_id = ? AND status = 'accepted'
+            )
+            OR u.id IN (
+                SELECT sender_id FROM connect_requests
+                WHERE receiver_id = ? AND status = 'accepted'
+            )
         )
         ORDER BY LOWER(u.name) ASC
     ''', (user_id, user_id, user_id, user_id, user_id)).fetchall()
 
     result = []
+
     for u in rows:
-        blocked_by_me, blocked_me = get_block_flags(conn, user_id, u['id'])
+        blocked_by_me, blocked_me = get_block_flags(
+            conn, user_id, u['id']
+        )
+
         if blocked_by_me or blocked_me:
             continue
+
         u_dict = dict(u)
-        u_dict['connection_status'] = get_connection_status(conn, user_id, u['id'])
+        u_dict['connection_status'] = get_connection_status(
+            conn, user_id, u['id']
+        )
+
         result.append(u_dict)
+
     return result
 
-def create_notification(conn, target_user_id, title, body, ntype='info', ref_id=None):
+
+def create_notification(
+    conn, target_user_id, title, body, ntype='info', ref_id=None
+):
     nid = str(uuid.uuid4())
+
     now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+
     conn.execute('''
-        INSERT INTO notifications (id, user_id, title, body, type, ref_id, is_read, created_at)
+        INSERT INTO notifications
+        (id, user_id, title, body, type, ref_id, is_read, created_at)
         VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-    ''', (nid, target_user_id, title, body, ntype, ref_id, now))
+    ''', (
+        nid, target_user_id, title, body, ntype, ref_id, now
+    ))
+
     return {
-        'id': nid, 'user_id': target_user_id, 'title': title, 'body': body,
-        'type': ntype, 'ref_id': ref_id, 'is_read': 0, 'created_at': now
+        'id': nid,
+        'user_id': target_user_id,
+        'title': title,
+        'body': body,
+        'type': ntype,
+        'ref_id': ref_id,
+        'is_read': 0,
+        'created_at': now
     }
 
 # -------------------------------------------------------------
