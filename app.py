@@ -343,7 +343,9 @@ def send_real_email_otp(recipient_email, otp_code, custom_cfg=None):
             data=data,
             headers={
                 "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "ChatPulse/1.0"
             },
             method="POST"
         )
