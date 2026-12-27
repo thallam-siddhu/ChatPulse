@@ -77,7 +77,20 @@ class WebRTCService {
 
     // Start Outgoing Call
     async initiateCall(receiver, callType) {
-        if (!currentUser) return;
+        if (!currentUser || !receiver || !receiver.id) return;
+
+        try {
+            const permRes = await fetch(`/api/users/can-communicate/${encodeURIComponent(receiver.id)}`);
+            const permData = await permRes.json();
+            if (!permRes.ok || !permData.allowed) {
+                showToast(permData.error || 'Cannot call this user until your request is accepted.', true);
+                return;
+            }
+        } catch (err) {
+            showToast('Unable to verify call permission.', true);
+            return;
+        }
+
         this.currentCall = {
             targetId: receiver.id,
             targetName: receiver.name,

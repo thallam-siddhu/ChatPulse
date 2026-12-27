@@ -890,6 +890,17 @@
         </div>
     </div>
 
+    <!-- User Call History Modal (All calls with a single user + right-click/long-press delete) -->
+    <div id="modal-user-call-history" class="modal-backdrop hidden" onclick="closeModalOnBackdrop(event, 'modal-user-call-history')">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3 id="call-history-modal-title">Call History</h3>
+                <button class="btn-icon" onclick="closeUserCallHistoryModal()"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="modal-body" id="call-history-modal-body"></div>
+        </div>
+    </div>
+
     <!-- Floating Context Menu (Messages & Chats Long-Press / Right-Click) -->
     <div id="floating-context-menu" class="context-menu hidden"></div>
 

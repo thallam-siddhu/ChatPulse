@@ -748,13 +748,18 @@ function initSocket() {
 
     socket.on('connect_request_updated', (data) => {
         if (data.action === 'accept') {
-            showToast('Your message request was accepted! You can now chat & call.');
-            if (activeChatContact && activeChatContact.id === data.responder_id) {
+            if (data.sender_id !== currentUser.id) {
+                showToast('Your message request was accepted! You can now chat & call.');
+            }
+            if (activeChatContact && (activeChatContact.id === data.responder_id || activeChatContact.id === data.sender_id)) {
                 activeChatContact.connection_status = 'accepted';
                 updateChatPermissionsUI();
             }
+            if (viewedProfileUser && (viewedProfileUser.id === data.responder_id || viewedProfileUser.id === data.sender_id)) {
+                openUserProfileModal(viewedProfileUser.id);
+            }
         } else if (data.action === 'decline') {
-            if (activeChatContact && activeChatContact.id === data.responder_id) {
+            if (activeChatContact && (activeChatContact.id === data.responder_id || activeChatContact.id === data.sender_id)) {
                 activeChatContact.connection_status = 'none';
                 updateChatPermissionsUI();
             }
@@ -1474,6 +1479,123 @@ function renderMessagesStream() {
     currentChatMessages.forEach(msg => appendMessageToStream(msg));
 }
 
+function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!n || n <= 0) return '0 KB';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let idx = 0;
+    let val = n;
+    while (val >= 1024 && idx < units.length - 1) {
+        val /= 1024;
+        idx++;
+    }
+    return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(val >= 100 ? 0 : (idx >= 2 ? 2 : 1))} ${units[idx]}`;
+}
+
+function getDownloadedMediaSet() {
+    if (!currentUser) return new Set();
+    try {
+        const raw = localStorage.getItem(`chatpulse_dl_${currentUser.id}`);
+        return new Set(raw ? JSON.parse(raw) : []);
+    } catch (_) {
+        return new Set();
+    }
+}
+
+function markMediaDownloaded(msgId) {
+    if (!currentUser || !msgId) return;
+    try {
+        const set = getDownloadedMediaSet();
+        set.add(msgId);
+        localStorage.setItem(`chatpulse_dl_${currentUser.id}`, JSON.stringify(Array.from(set).slice(-300)));
+    } catch (_) {}
+}
+
+function buildRingSvg(pct = 0, spinning = false) {
+    const r = 22;
+    const c = 2 * Math.PI * r;
+    const offset = c * (1 - Math.max(0, Math.min(100, pct)) / 100);
+    return `
+        <div class="media-progress-ring">
+            <svg class="${spinning ? 'ring-spin' : ''}" viewBox="0 0 54 54">
+                <circle class="ring-bg" cx="27" cy="27" r="${r}"></circle>
+                <circle class="ring-fg" cx="27" cy="27" r="${r}" stroke-dasharray="${c}" stroke-dashoffset="${offset}"></circle>
+            </svg>
+            <span class="media-progress-pct">${Math.round(pct)}%</span>
+        </div>
+    `;
+}
+
+async function startMediaDownload(msgId, url, fileSize, btnEl) {
+    const box = btnEl.closest('.media-transfer-box');
+    const overlay = btnEl.closest('.media-transfer-overlay');
+    if (!box || !overlay) return;
+
+    const totalLabel = fileSize ? formatBytes(fileSize) : '';
+    overlay.innerHTML = `
+        ${buildRingSvg(10, true)}
+        <span class="media-size-pill">${totalLabel ? `0 / ${totalLabel}` : 'Downloading...'}</span>
+    `;
+
+    const updateProgress = (pct, loadedBytes, knownTotal) => {
+        const circle = overlay.querySelector('.ring-fg');
+        const pctEl = overlay.querySelector('.media-progress-pct');
+        const sizeEl = overlay.querySelector('.media-size-pill');
+        const r = 22;
+        const c = 2 * Math.PI * r;
+        if (circle) circle.setAttribute('stroke-dashoffset', String(c * (1 - pct / 100)));
+        if (pctEl) pctEl.textContent = `${Math.round(pct)}%`;
+        if (sizeEl) {
+            if (knownTotal > 0) {
+                sizeEl.textContent = `${formatBytes(loadedBytes)} / ${formatBytes(knownTotal)}`;
+            } else if (loadedBytes > 0) {
+                sizeEl.textContent = `${formatBytes(loadedBytes)}`;
+            }
+        }
+    };
+
+    try {
+        const res = await fetch(url);
+        const hdrLen = Number(res.headers.get('Content-Length') || fileSize || 0);
+        if (res.body && res.body.getReader) {
+            const reader = res.body.getReader();
+            const chunks = [];
+            let loaded = 0;
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                chunks.push(value);
+                loaded += value.length;
+                const pct = hdrLen > 0 ? Math.min(98, (loaded / hdrLen) * 100) : 70;
+                updateProgress(pct, loaded, hdrLen);
+            }
+            const blob = new Blob(chunks);
+            const finalTotal = hdrLen || blob.size;
+            updateProgress(100, finalTotal, finalTotal);
+            await new Promise(r => setTimeout(r, 260));
+        } else {
+            await res.blob();
+            updateProgress(100, fileSize, fileSize);
+            await new Promise(r => setTimeout(r, 260));
+        }
+
+        markMediaDownloaded(msgId);
+        overlay.remove();
+        const blurred = box.querySelector('.media-blur-preview');
+        if (blurred) blurred.classList.remove('media-blur-preview');
+        const vid = box.querySelector('video');
+        if (vid) vid.setAttribute('controls', 'controls');
+    } catch (e) {
+        showToast('Failed to download media', true);
+        overlay.innerHTML = `
+            <button type="button" class="media-circle-btn" title="Retry Download" onclick="event.stopPropagation(); startMediaDownload('${msgId}', '${escapeAttr(url)}', ${Number(fileSize || 0)}, this)">
+                <i class="fa-solid fa-arrow-down"></i>
+            </button>
+            <span class="media-size-pill">${totalLabel || 'Download'}</span>
+        `;
+    }
+}
+
 function appendMessageToStream(msg) {
     const container = document.getElementById('messages-stream');
     const isMe = msg.sender_id === currentUser.id;
@@ -1495,7 +1617,6 @@ function appendMessageToStream(msg) {
     row.dataset.msgId = msg.id;
 
     const isDeletedMsg = msg.is_unsent === 2 || msg.msg_type === 'deleted';
-    const isMedia = !isDeletedMsg && (msg.msg_type === 'image' || msg.msg_type === 'video');
 
     let replyHtml = '';
     if (!isDeletedMsg && msg.reply_to_id) {
@@ -1510,13 +1631,28 @@ function appendMessageToStream(msg) {
         `;
     }
 
+    const downloadedSet = getDownloadedMediaSet();
+    const needsDownload = !isMe && !isDeletedMsg && (msg.msg_type === 'image' || msg.msg_type === 'video') && !downloadedSet.has(msg.id);
+    const sizeText = msg.file_size ? formatBytes(msg.file_size) : 'Media';
+
     let contentHtml = '';
     if (isDeletedMsg) {
         contentHtml = `<span class="msg-text deleted-msg-text"><i>🚫 This message was deleted</i></span>`;
     } else if (msg.msg_type === 'image') {
+        const downloadOverlay = needsDownload ? `
+            <div class="media-transfer-overlay">
+                <button type="button" class="media-circle-btn" title="Download Photo" onclick="event.stopPropagation(); startMediaDownload('${msg.id}', '${escapeAttr(msg.media_url)}', ${Number(msg.file_size || 0)}, this)">
+                    <i class="fa-solid fa-arrow-down"></i>
+                </button>
+                <span class="media-size-pill">${escapeHtml(sizeText)}</span>
+            </div>
+        ` : '';
         contentHtml = `
             <div class="media-with-forward">
-                <img src="${msg.media_url}" class="msg-image" alt="Image" onclick="viewFullImage('${msg.media_url}')">
+                <div class="media-transfer-box">
+                    <img src="${msg.media_url}" class="msg-image ${needsDownload ? 'media-blur-preview' : ''}" alt="Image" onclick="viewFullImage('${msg.media_url}')">
+                    ${downloadOverlay}
+                </div>
                 <button type="button" class="media-forward-btn" title="Forward photo" onclick="event.stopPropagation(); openForwardById('${msg.id}')">
                     <i class="fa-solid fa-share"></i>
                 </button>
@@ -1526,9 +1662,20 @@ function appendMessageToStream(msg) {
             contentHtml += `<div class="msg-text">${escapeHtml(msg.text)}</div>`;
         }
     } else if (msg.msg_type === 'video') {
+        const downloadOverlay = needsDownload ? `
+            <div class="media-transfer-overlay">
+                <button type="button" class="media-circle-btn" title="Download Video" onclick="event.stopPropagation(); startMediaDownload('${msg.id}', '${escapeAttr(msg.media_url)}', ${Number(msg.file_size || 0)}, this)">
+                    <i class="fa-solid fa-arrow-down"></i>
+                </button>
+                <span class="media-size-pill">${escapeHtml(sizeText)}</span>
+            </div>
+        ` : '';
         contentHtml = `
             <div class="media-with-forward">
-                <video src="${msg.media_url}" class="msg-video" controls playsinline preload="metadata"></video>
+                <div class="media-transfer-box">
+                    <video src="${msg.media_url}" class="msg-video ${needsDownload ? 'media-blur-preview' : ''}" ${needsDownload ? '' : 'controls'} playsinline preload="metadata"></video>
+                    ${downloadOverlay}
+                </div>
                 <button type="button" class="media-forward-btn" title="Forward video" onclick="event.stopPropagation(); openForwardById('${msg.id}')">
                     <i class="fa-solid fa-share"></i>
                 </button>
@@ -1553,17 +1700,6 @@ function appendMessageToStream(msg) {
     const reactionsObj = typeof msg.reactions === 'string' ? JSON.parse(msg.reactions || '{}') : (msg.reactions || {});
     const reactionsHtml = getReactionsHtml(reactionsObj);
 
-    const hoverActions = !isDeletedMsg ? `
-        <div class="msg-hover-actions">
-            <button class="msg-action-btn" title="Reply" onclick="startReplyById('${msg.id}')"><i class="fa-solid fa-reply"></i></button>
-            ${msg.msg_type === 'text' ? `<button class="msg-action-btn" title="Copy text" onclick="copyMessageText('${escapeAttr(msg.text)}')"><i class="fa-regular fa-copy"></i></button>` : ''}
-            <button class="msg-action-btn" title="Forward" onclick="openForwardById('${msg.id}')"><i class="fa-solid fa-share"></i></button>
-            ${isMe && msg.msg_type === 'text' ? `<button class="msg-action-btn" title="Edit" onclick="startEditingMessage('${msg.id}', '${escapeAttr(msg.text)}')"><i class="fa-solid fa-pen"></i></button>` : ''}
-            ${isMe ? `<button class="msg-action-btn" title="Unsend" onclick="unsendCurrentMessage('${msg.id}')"><i class="fa-solid fa-rotate-left"></i></button>` : ''}
-            <button class="msg-action-btn" title="More options" onclick="openMessageMenuFromBtn(event, '${msg.id}', ${isMe})"><i class="fa-solid fa-ellipsis-vertical"></i></button>
-        </div>
-    ` : '';
-
     const showRead = !activeGroup && isMe && showReadTicksForChat && msg.is_read;
     const groupSenderTag = activeGroup && !isMe && msg.sender_name && !isDeletedMsg
         ? `<div class="group-msg-sender">${escapeHtml(msg.sender_name)}</div>`
@@ -1571,7 +1707,6 @@ function appendMessageToStream(msg) {
 
     row.innerHTML = `
         <div class="swipe-reply-indicator"><i class="fa-solid fa-reply"></i></div>
-        ${hoverActions}
         <div class="message-bubble">
             ${groupSenderTag}
             ${msg.is_forwarded && !isDeletedMsg ? `<div class="forwarded-tag"><i class="fa-solid fa-share" style="font-size:9px;"></i> Forwarded</div>` : ''}
@@ -1585,6 +1720,22 @@ function appendMessageToStream(msg) {
         </div>
         ${reactionsHtml}
     `;
+
+    // Resolve missing file_size lazily for older received media
+    if (needsDownload && (!msg.file_size || msg.file_size === 0) && msg.media_url) {
+        fetch(msg.media_url, { method: 'HEAD' }).then(r => {
+            const len = Number(r.headers.get('Content-Length') || 0);
+            if (len > 0) {
+                msg.file_size = len;
+                const pill = row.querySelector('.media-size-pill');
+                if (pill) pill.textContent = formatBytes(len);
+                const btn = row.querySelector('.media-circle-btn');
+                if (btn) {
+                    btn.setAttribute('onclick', `event.stopPropagation(); startMediaDownload('${msg.id}', '${escapeAttr(msg.media_url)}', ${len}, this)`);
+                }
+            }
+        }).catch(() => {});
+    }
 
     const bubble = row.querySelector('.message-bubble');
     if (bubble) {
@@ -1785,6 +1936,45 @@ function insertEmoji(emoji) {
     input.focus();
 }
 
+function appendTempUploadBubble(tempId, previewUrl, isVideo, totalBytes) {
+    const container = document.getElementById('messages-stream');
+    if (!container) return null;
+    const row = document.createElement('div');
+    row.className = 'message-bubble-row sent';
+    row.id = tempId;
+    row.innerHTML = `
+        <div class="message-bubble">
+            <div class="media-transfer-box">
+                ${isVideo
+                    ? `<video src="${previewUrl}" class="msg-video media-blur-preview" muted playsinline></video>`
+                    : `<img src="${previewUrl}" class="msg-image media-blur-preview" alt="Uploading">`
+                }
+                <div class="media-transfer-overlay">
+                    ${buildRingSvg(0, true)}
+                    <span class="media-size-pill">Sending • ${formatBytes(totalBytes)}</span>
+                </div>
+            </div>
+            <div class="msg-footer"><span>Sending...</span></div>
+        </div>
+    `;
+    container.appendChild(row);
+    scrollMessagesToBottom();
+    return row;
+}
+
+function updateTempUploadBubble(tempId, pct, totalBytes) {
+    const row = document.getElementById(tempId);
+    if (!row) return;
+    const circle = row.querySelector('.ring-fg');
+    const pctEl = row.querySelector('.media-progress-pct');
+    const sizeEl = row.querySelector('.media-size-pill');
+    const r = 22;
+    const c = 2 * Math.PI * r;
+    if (circle) circle.setAttribute('stroke-dashoffset', String(c * (1 - pct / 100)));
+    if (pctEl) pctEl.textContent = `${Math.round(pct)}%`;
+    if (sizeEl) sizeEl.textContent = `${formatBytes(totalBytes)} • ${Math.round(pct)}%`;
+}
+
 async function handleFileUpload(e) {
     const file = e.target.files[0];
     e.target.value = '';
@@ -1802,38 +1992,66 @@ async function handleFileUpload(e) {
     const formData = new FormData();
     formData.append('file', file);
 
-    showToast(isVideo ? 'Uploading video...' : 'Uploading photo from gallery...');
-    try {
-        const res = await fetch('/api/upload', { method: 'POST', body: formData });
-        const data = await res.json();
-        if (res.ok) {
-            const payload = {
-                sender_id: currentUser.id,
-                text: isVideo ? 'Video' : 'Photo',
-                type: isVideo ? 'video' : 'image',
-                media_url: data.url
-            };
-            if (activeGroup) {
-                payload.group_id = activeGroup.id;
-            } else {
-                payload.receiver_id = activeChatContact.id;
-            }
-            if (replyingToMessage) {
-                payload.reply_to_id = replyingToMessage.id;
-                payload.reply_to_text = replyingToMessage.text;
-                payload.reply_to_sender = replyingToMessage.sender_id === currentUser.id
-                    ? 'You'
-                    : (replyingToMessage.sender_name || (activeChatContact ? activeChatContact.name : 'User'));
-                payload.reply_to_type = replyingToMessage.msg_type;
-                cancelReplyMessage();
-            }
-            socket.emit('send_message', payload);
-        } else {
-            showToast(data.error || 'Upload failed', true);
+    const tempId = `temp_upload_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const previewUrl = URL.createObjectURL(file);
+    appendTempUploadBubble(tempId, previewUrl, isVideo, file.size);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload', true);
+
+    xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+            const pct = Math.min(99, (ev.loaded / ev.total) * 100);
+            updateTempUploadBubble(tempId, pct, file.size);
         }
-    } catch (err) {
+    };
+
+    xhr.onload = () => {
+        const tempEl = document.getElementById(tempId);
+        if (tempEl) tempEl.remove();
+        URL.revokeObjectURL(previewUrl);
+
+        try {
+            const data = JSON.parse(xhr.responseText || '{}');
+            if (xhr.status >= 200 && xhr.status < 300 && data.url) {
+                const payload = {
+                    sender_id: currentUser.id,
+                    text: isVideo ? 'Video' : 'Photo',
+                    type: isVideo ? 'video' : 'image',
+                    media_url: data.url,
+                    file_size: data.size || file.size
+                };
+                if (activeGroup) {
+                    payload.group_id = activeGroup.id;
+                } else {
+                    payload.receiver_id = activeChatContact.id;
+                }
+                if (replyingToMessage) {
+                    payload.reply_to_id = replyingToMessage.id;
+                    payload.reply_to_text = replyingToMessage.text;
+                    payload.reply_to_sender = replyingToMessage.sender_id === currentUser.id
+                        ? 'You'
+                        : (replyingToMessage.sender_name || (activeChatContact ? activeChatContact.name : 'User'));
+                    payload.reply_to_type = replyingToMessage.msg_type;
+                    cancelReplyMessage();
+                }
+                socket.emit('send_message', payload);
+            } else {
+                showToast(data.error || 'Upload failed', true);
+            }
+        } catch (_) {
+            showToast('Upload failed', true);
+        }
+    };
+
+    xhr.onerror = () => {
+        const tempEl = document.getElementById(tempId);
+        if (tempEl) tempEl.remove();
+        URL.revokeObjectURL(previewUrl);
         showToast('Failed to upload file', true);
-    }
+    };
+
+    xhr.send(formData);
 }
 
 // Voice Note Recording
@@ -1981,11 +2199,11 @@ function deleteMessageForMe(msgId) {
 function openForwardById(msgId) {
     const msg = currentChatMessages.find(m => m.id === msgId);
     if (!msg) return;
-    openForwardModal(msg.id, msg.text, msg.msg_type, msg.media_url);
+    openForwardModal(msg.id, msg.text, msg.msg_type, msg.media_url, msg.file_size || 0);
 }
 
-function openForwardModal(msgId, text, type, mediaUrl) {
-    messageToForward = { msgId, text, type, mediaUrl };
+function openForwardModal(msgId, text, type, mediaUrl, fileSize = 0) {
+    messageToForward = { msgId, text, type, mediaUrl, fileSize };
     document.getElementById('forward-preview-text').textContent = text || (type === 'video' ? 'Video' : 'Photo/Audio');
     document.getElementById('modal-forward').classList.remove('hidden');
     loadUsersToForward();
@@ -2051,7 +2269,8 @@ function executeForwardTo(targetId) {
         target_ids: [targetId],
         text: messageToForward.text,
         type: messageToForward.type,
-        media_url: messageToForward.mediaUrl
+        media_url: messageToForward.mediaUrl,
+        file_size: messageToForward.fileSize || 0
     });
     closeForwardModal();
     showToast('Sent! ↗️');
@@ -2394,117 +2613,289 @@ function filterCalls(type, btn) {
     renderCallsView();
 }
 
+let groupedCallsCache = {};
+let activeCallHistoryUserId = null;
+
 function renderCallsView() {
     const container = document.getElementById('calls-list-container');
     if (!container) return;
     container.innerHTML = '';
 
     const q = callsSearchQuery;
-    const filteredContacts = callsContactsCache.filter(u => {
-        if (!q) return true;
-        return (u.name || '').toLowerCase().includes(q) || (u.username || '').toLowerCase().includes(q);
+    const userMap = {};
+
+    // Start with all communicated contacts (shows 1 row per user even if called multiple times)
+    callsContactsCache.forEach(u => {
+        userMap[u.id] = {
+            id: u.id,
+            name: u.name,
+            username: u.username || 'user',
+            avatar: u.avatar || 'avatar_1',
+            is_private: Boolean(u.is_private),
+            connection_status: u.connection_status || 'none',
+            is_blocked_by_me: Boolean(u.is_blocked_by_me),
+            has_blocked_me: Boolean(u.has_blocked_me),
+            calls: []
+        };
     });
 
-    let logs = currentCallsTabFilter === 'missed'
-        ? cachedCalls.filter(c => (c.status === 'missed' || c.status === 'declined') && c.receiver_id === currentUser.id)
-        : cachedCalls;
+    // Attach all calls under their unique peer user ID
+    cachedCalls.forEach(call => {
+        const isOutgoing = call.caller_id === currentUser.id;
+        const otherId = isOutgoing ? call.receiver_id : call.caller_id;
+        const otherName = isOutgoing ? call.receiver_name : call.caller_name;
+        const otherAvatar = isOutgoing ? call.receiver_avatar : call.caller_avatar;
 
-    if (q) {
-        logs = logs.filter(call => {
-            const otherName = call.caller_id === currentUser.id ? call.receiver_name : call.caller_name;
-            return (otherName || '').toLowerCase().includes(q);
-        });
-    }
+        if (!userMap[otherId]) {
+            userMap[otherId] = {
+                id: otherId,
+                name: otherName || 'User',
+                username: 'user',
+                avatar: otherAvatar || 'avatar_1',
+                is_private: false,
+                connection_status: 'none',
+                is_blocked_by_me: false,
+                has_blocked_me: false,
+                calls: []
+            };
+        }
+        userMap[otherId].calls.push(call);
+    });
 
-    if (filteredContacts.length === 0 && logs.length === 0) {
+    groupedCallsCache = userMap;
+
+    let entries = Object.values(userMap).filter(entry => {
+        if (q) {
+            const matchName = (entry.name || '').toLowerCase().includes(q);
+            const matchUser = (entry.username || '').toLowerCase().includes(q);
+            if (!matchName && !matchUser) return false;
+        }
+        if (currentCallsTabFilter === 'missed') {
+            return entry.calls.some(c => (c.status === 'missed' || c.status === 'declined') && c.receiver_id === currentUser.id);
+        }
+        return true;
+    });
+
+    // Sort: users with recent calls first (by latest call created_at desc), then alphabetical
+    entries.sort((a, b) => {
+        const tA = a.calls[0]?.created_at || '';
+        const tB = b.calls[0]?.created_at || '';
+        if (tA !== tB) return tB.localeCompare(tA);
+        return (a.name || '').localeCompare(b.name || '');
+    });
+
+    if (entries.length === 0) {
         container.innerHTML = `
             <div class="empty-state">
                 <i class="fa-solid fa-phone-slash"></i>
-                <p>${q ? 'No matching contacts or call logs.' : 'No chatted contacts or call logs yet.'}</p>
+                <p>${q ? 'No matching contacts or call logs.' : (currentCallsTabFilter === 'missed' ? 'No missed calls.' : 'No chatted contacts or call logs yet.')}</p>
             </div>
         `;
         return;
     }
 
-    if (filteredContacts.length > 0 && currentCallsTabFilter === 'all') {
-        const hdr = document.createElement('div');
-        hdr.className = 'calls-section-label';
-        hdr.textContent = 'Chatted People';
-        container.appendChild(hdr);
+    entries.forEach(entry => {
+        const latest = entry.calls[0];
+        const callCount = entry.calls.length;
+        const isLockedPrivate = entry.is_private && entry.connection_status !== 'accepted';
+        const isBlocked = entry.is_blocked_by_me || entry.has_blocked_me;
 
-        filteredContacts.forEach(u => {
-            const row = document.createElement('div');
-            row.className = 'call-item';
-            row.innerHTML = `
-                <div style="cursor:pointer;" onclick="openUserProfileModal('${u.id}')">
-                    ${renderAvatarHtml(u.avatar, 'avatar-medium')}
-                </div>
-                <div class="call-item-info" style="cursor:pointer;" onclick="openChatByUserId('${u.id}')">
-                    <div class="call-item-name">${escapeHtml(u.name)}</div>
-                    <div class="call-item-meta">@${escapeHtml(u.username || 'user')}</div>
-                </div>
-                <div class="call-row-actions">
-                    <button class="btn-icon call-quick-btn" title="Audio Call" onclick="redialCall('${u.id}', '${escapeAttr(u.name)}', '${escapeAttr(u.avatar)}', 'audio')">
-                        <i class="fa-solid fa-phone"></i>
-                    </button>
-                    <button class="btn-icon call-quick-btn" title="Video Call" onclick="redialCall('${u.id}', '${escapeAttr(u.name)}', '${escapeAttr(u.avatar)}', 'video')">
-                        <i class="fa-solid fa-video"></i>
-                    </button>
-                </div>
+        let metaHtml = `<span style="color:var(--primary);">@${escapeHtml(entry.username)}</span>`;
+        if (latest) {
+            const isOutgoing = latest.caller_id === currentUser.id;
+            const isMissed = latest.status === 'missed' || latest.status === 'declined';
+            const dirClass = isMissed ? 'call-dir-missed' : (isOutgoing ? 'call-dir-outgoing' : 'call-dir-incoming');
+            const dirIcon = isOutgoing ? 'fa-arrow-up-right' : 'fa-arrow-down-left';
+            const kindLabel = latest.call_type === 'video' ? 'Video' : 'Voice';
+            const countBadge = callCount > 1 ? ` (${callCount})` : '';
+            metaHtml = `
+                <i class="fa-solid ${dirIcon} ${dirClass}"></i>
+                <span>${kindLabel} • ${formatFullDateTime(latest.created_at)}${countBadge}</span>
             `;
-            container.appendChild(row);
+        }
+
+        const item = document.createElement('div');
+        item.className = 'call-item';
+        item.onclick = () => openUserCallHistoryModal(entry.id);
+        item.oncontextmenu = (e) => {
+            e.preventDefault();
+            openCallUserContextMenu(e.clientX, e.clientY, entry);
+        };
+        attachLongPress(item, (x, y) => openCallUserContextMenu(x, y, entry));
+
+        const callBtnsHtml = (isLockedPrivate || isBlocked)
+            ? `<button class="btn-icon" title="Private or Blocked" onclick="event.stopPropagation(); openUserProfileModal('${entry.id}')">
+                    <i class="fa-solid fa-lock" style="color: var(--warning);"></i>
+               </button>`
+            : `
+                <button class="btn-icon call-quick-btn" title="Audio Call" onclick="event.stopPropagation(); redialCall('${entry.id}', '${escapeAttr(entry.name)}', '${escapeAttr(entry.avatar)}', 'audio')">
+                    <i class="fa-solid fa-phone"></i>
+                </button>
+                <button class="btn-icon call-quick-btn" title="Video Call" onclick="event.stopPropagation(); redialCall('${entry.id}', '${escapeAttr(entry.name)}', '${escapeAttr(entry.avatar)}', 'video')">
+                    <i class="fa-solid fa-video"></i>
+                </button>
+            `;
+
+        item.innerHTML = `
+            ${renderAvatarHtml(entry.avatar, 'avatar-medium')}
+            <div class="call-item-info">
+                <div class="call-item-name">
+                    ${escapeHtml(entry.name)}
+                    ${entry.is_private ? ' <i class="fa-solid fa-lock" style="font-size:11px; color:var(--warning);"></i>' : ''}
+                </div>
+                <div class="call-item-meta">${metaHtml}</div>
+            </div>
+            <div class="call-row-actions">${callBtnsHtml}</div>
+        `;
+        container.appendChild(item);
+    });
+}
+
+function openCallUserContextMenu(x, y, entry) {
+    const items = [
+        {
+            label: 'View Call History',
+            icon: 'fa-solid fa-clock-rotate-left',
+            action: () => openUserCallHistoryModal(entry.id)
+        },
+        {
+            label: 'Open Profile',
+            icon: 'fa-regular fa-id-badge',
+            action: () => openUserProfileModal(entry.id)
+        }
+    ];
+    if (entry.calls.length > 0) {
+        items.push({
+            label: 'Delete from Call History',
+            icon: 'fa-solid fa-trash-can',
+            danger: true,
+            action: () => deleteAllCallsWithUser(entry.id, entry.name)
+        });
+    }
+    showFloatingContextMenu(x, y, items);
+}
+
+function openUserCallHistoryModal(userId) {
+    const entry = groupedCallsCache[userId];
+    if (!entry) return;
+    activeCallHistoryUserId = userId;
+
+    document.getElementById('call-history-modal-title').textContent = `${entry.name} • Call History`;
+    const bodyEl = document.getElementById('call-history-modal-body');
+
+    const isLockedPrivate = entry.is_private && entry.connection_status !== 'accepted';
+    const isBlocked = entry.is_blocked_by_me || entry.has_blocked_me;
+    const headerActions = (isLockedPrivate || isBlocked)
+        ? `<button class="btn btn-secondary btn-sm" onclick="closeUserCallHistoryModal(); openUserProfileModal('${entry.id}')"><i class="fa-solid fa-lock"></i> View Profile / Request</button>`
+        : `
+            <button class="btn btn-primary btn-sm" onclick="closeUserCallHistoryModal(); redialCall('${entry.id}', '${escapeAttr(entry.name)}', '${escapeAttr(entry.avatar)}', 'audio')"><i class="fa-solid fa-phone"></i> Audio Call</button>
+            <button class="btn btn-secondary btn-sm" onclick="closeUserCallHistoryModal(); redialCall('${entry.id}', '${escapeAttr(entry.name)}', '${escapeAttr(entry.avatar)}', 'video')"><i class="fa-solid fa-video"></i> Video Call</button>
+        `;
+
+    let logsHtml = '';
+    if (entry.calls.length === 0) {
+        logsHtml = `<p class="text-muted text-center" style="padding: 20px;">No call history with ${escapeHtml(entry.name)} yet.</p>`;
+    } else {
+        logsHtml = `<div class="call-history-list" id="user-call-history-items"></div>`;
+    }
+
+    bodyEl.innerHTML = `
+        <div style="display:flex; align-items:center; gap:12px; padding-bottom:12px; border-bottom:1px solid var(--border-color);">
+            ${renderAvatarHtml(entry.avatar, 'avatar-medium')}
+            <div style="flex:1;">
+                <div style="font-weight:700; font-size:15.5px;">${escapeHtml(entry.name)}</div>
+                <div style="font-size:12px; color:var(--primary);">@${escapeHtml(entry.username)}</div>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">${headerActions}</div>
+        </div>
+        ${entry.calls.length > 0 ? `<small class="text-muted" style="display:block; margin-top:10px; font-size:11.5px;">Right-click or long-press a call entry to delete it from history.</small>` : ''}
+        ${logsHtml}
+    `;
+
+    const listEl = document.getElementById('user-call-history-items');
+    if (listEl) {
+        entry.calls.forEach(call => {
+            const isOutgoing = call.caller_id === currentUser.id;
+            const isMissed = call.status === 'missed' || call.status === 'declined';
+            const isVideo = call.call_type === 'video';
+            const dirLabel = isMissed ? (call.status === 'declined' ? 'Declined' : 'Missed') : (isOutgoing ? 'Outgoing' : 'Incoming');
+            const dirClass = isMissed ? 'call-dir-missed' : (isOutgoing ? 'call-dir-outgoing' : 'call-dir-incoming');
+            const dirIcon = isOutgoing ? 'fa-arrow-up-right' : 'fa-arrow-down-left';
+            const durText = call.duration > 0 ? `${Math.floor(call.duration / 60)}m ${call.duration % 60}s` : dirLabel;
+
+            const row = document.createElement('div');
+            row.className = 'call-log-detail-item';
+            row.innerHTML = `
+                <div style="display:flex; align-items:center; gap:10px;">
+                    <i class="fa-solid ${isVideo ? 'fa-video' : 'fa-phone'}" style="color:var(--primary);"></i>
+                    <div>
+                        <div style="font-size:13.5px; font-weight:600;">
+                            <i class="fa-solid ${dirIcon} ${dirClass}" style="margin-right:4px;"></i>
+                            ${isVideo ? 'Video Call' : 'Voice Call'} • ${dirLabel}
+                        </div>
+                        <div style="font-size:12px; color:var(--text-muted);">${formatFullDateTime(call.created_at)} • ${durText}</div>
+                    </div>
+                </div>
+                <button type="button" class="btn-icon" title="Delete from history" onclick="event.stopPropagation(); deleteSingleCallFromHistory('${call.id}')">
+                    <i class="fa-solid fa-trash-can" style="color:#ef4444; font-size:13px;"></i>
+                </button>
+            `;
+            row.oncontextmenu = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openSingleCallContextMenu(e.clientX, e.clientY, call.id);
+            };
+            attachLongPress(row, (x, y) => openSingleCallContextMenu(x, y, call.id));
+            listEl.appendChild(row);
         });
     }
 
-    if (logs.length > 0) {
-        const hdr = document.createElement('div');
-        hdr.className = 'calls-section-label';
-        hdr.textContent = currentCallsTabFilter === 'missed' ? 'Missed Calls' : 'Recent Call History';
-        container.appendChild(hdr);
+    document.getElementById('modal-user-call-history').classList.remove('hidden');
+}
 
-        logs.forEach(call => {
-            const isOutgoing = call.caller_id === currentUser.id;
-            const isMissed = call.status === 'missed' || call.status === 'declined';
-            const otherName = isOutgoing ? call.receiver_name : call.caller_name;
-            const otherAvatar = isOutgoing ? call.receiver_avatar : call.caller_avatar;
-            const otherId = isOutgoing ? call.receiver_id : call.caller_id;
+function closeUserCallHistoryModal() {
+    document.getElementById('modal-user-call-history').classList.add('hidden');
+    activeCallHistoryUserId = null;
+}
 
-            let dirClass = 'call-dir-incoming';
-            let dirIcon = 'fa-arrow-down-left';
-            if (isMissed) {
-                dirClass = 'call-dir-missed';
-                dirIcon = 'fa-arrow-down-left';
-            } else if (isOutgoing) {
-                dirClass = 'call-dir-outgoing';
-                dirIcon = 'fa-arrow-up-right';
+function openSingleCallContextMenu(x, y, callId) {
+    showFloatingContextMenu(x, y, [
+        {
+            label: 'Delete from History',
+            icon: 'fa-solid fa-trash-can',
+            danger: true,
+            action: () => deleteSingleCallFromHistory(callId)
+        }
+    ]);
+}
+
+async function deleteSingleCallFromHistory(callId) {
+    try {
+        const res = await fetch(`/api/calls/${encodeURIComponent(callId)}`, { method: 'DELETE' });
+        if (res.ok) {
+            showToast('Deleted from call history');
+            await loadCallsHistory();
+            if (activeCallHistoryUserId && groupedCallsCache[activeCallHistoryUserId]) {
+                openUserCallHistoryModal(activeCallHistoryUserId);
+            } else {
+                closeUserCallHistoryModal();
             }
+        }
+    } catch (_) {
+        showToast('Failed to delete call entry', true);
+    }
+}
 
-            const durationStr = call.duration > 0
-                ? `• ${Math.floor(call.duration / 60)}m ${call.duration % 60}s`
-                : (isMissed ? '• Missed' : '');
-
-            const item = document.createElement('div');
-            item.className = 'call-item';
-            item.innerHTML = `
-                ${renderAvatarHtml(otherAvatar, 'avatar-medium')}
-                <div class="call-item-info">
-                    <div class="call-item-name">${escapeHtml(otherName)}</div>
-                    <div class="call-item-meta">
-                        <i class="fa-solid ${dirIcon} ${dirClass}"></i>
-                        <span>${formatMessageTime(call.created_at)} ${durationStr}</span>
-                    </div>
-                </div>
-                <div class="call-row-actions">
-                    <button class="btn-icon call-quick-btn" title="Audio Call" onclick="redialCall('${otherId}', '${escapeAttr(otherName)}', '${escapeAttr(otherAvatar)}', 'audio')">
-                        <i class="fa-solid fa-phone"></i>
-                    </button>
-                    <button class="btn-icon call-quick-btn" title="Video Call" onclick="redialCall('${otherId}', '${escapeAttr(otherName)}', '${escapeAttr(otherAvatar)}', 'video')">
-                        <i class="fa-solid fa-video"></i>
-                    </button>
-                </div>
-            `;
-            container.appendChild(item);
-        });
+async function deleteAllCallsWithUser(otherId, name) {
+    if (!confirm(`Delete all call history with ${name}?`)) return;
+    try {
+        const res = await fetch(`/api/calls/user/${encodeURIComponent(otherId)}`, { method: 'DELETE' });
+        if (res.ok) {
+            showToast(`Cleared call history with ${name}`);
+            await loadCallsHistory();
+        }
+    } catch (_) {
+        showToast('Failed to delete call history', true);
     }
 }
 
@@ -3197,6 +3588,18 @@ function formatMessageTime(dateStr) {
     const ampm = h >= 12 ? 'PM' : 'AM';
     h = h % 12 || 12;
     return `${h}:${m} ${ampm}`;
+}
+
+function formatFullDateTime(dateStr) {
+    if (!dateStr) return '';
+    const dt = new Date(dateStr.replace(' ', 'T') + 'Z');
+    return dt.toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit'
+    });
 }
 
 function escapeHtml(str) {

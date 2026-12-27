@@ -7,6 +7,9 @@ import sqlite3
 import smtplib
 import uuid
 import base64
+import mimetypes
+import atexit
+import threading
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -21,7 +24,13 @@ from PIL import Image, ImageOps
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'chatpulse-super-secret-key-2026')
+app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = (
+    os.environ.get('RENDER', '').strip().lower() == 'true'
+    or os.environ.get('SESSION_COOKIE_SECURE', '').strip().lower() == 'true'
+)
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
 
 DATA_DIR = os.environ.get('DATA_DIR', '').strip()
 if DATA_DIR:
@@ -42,9 +51,9 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
 online_users = {}
 
 # -------------------------------------------------------------
-# Configuration & .env Loader (Server-Side SMTP Credentials)
+# Configuration & .env Loader
 # -------------------------------------------------------------
-def load_env():
+def load_env(override=False):
     env_path = os.path.join(app.root_path, '.env')
     if os.path.exists(env_path):
         try:
@@ -53,11 +62,28 @@ def load_env():
                     line = line.strip()
                     if line and not line.startswith('#') and '=' in line:
                         k, v = line.split('=', 1)
-                        os.environ[k.strip()] = v.strip().strip('"').strip("'")
+                        key = k.strip()
+                        val = v.strip().strip('"').strip("'")
+                        if key and (override or key not in os.environ):
+                            os.environ[key] = val
         except Exception as e:
             print(f"[ENV] Could not read .env: {e}")
 
 load_env()
+
+def normalize_database_url(raw_url):
+    url = (raw_url or '').strip()
+    if url.startswith('postgres://'):
+        url = url.replace('postgres://', 'postgresql://', 1)
+    return url
+
+DATABASE_URL = normalize_database_url(os.environ.get('DATABASE_URL', ''))
+USE_POSTGRES = bool(DATABASE_URL)
+
+if USE_POSTGRES:
+    import psycopg
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
 
 def get_smtp_config():
     load_env()
@@ -83,208 +109,644 @@ def get_smtp_config():
     }
 
 # -------------------------------------------------------------
-# Database Setup & Migrations
+# Dual Database Layer (PostgreSQL Pool when DATABASE_URL is set, else SQLite)
 # -------------------------------------------------------------
+_pg_pool = None
+_pg_pool_lock = threading.Lock()
+
+def _get_pg_pool():
+    global _pg_pool
+    if _pg_pool is None:
+        with _pg_pool_lock:
+            if _pg_pool is None:
+                min_size = max(1, int(os.environ.get('DB_POOL_MIN_SIZE', '1')))
+                max_size = max(min_size, int(os.environ.get('DB_POOL_MAX_SIZE', '10')))
+                _pg_pool = ConnectionPool(
+                    conninfo=DATABASE_URL,
+                    min_size=min_size,
+                    max_size=max_size,
+                    timeout=30.0,
+                    max_idle=300.0,
+                    max_lifetime=1800.0,
+                    open=True,
+                    check=ConnectionPool.check_connection,
+                    kwargs={
+                        'row_factory': dict_row,
+                        'prepare_threshold': None,
+                    },
+                )
+    return _pg_pool
+
+def close_db_pool():
+    global _pg_pool
+    with _pg_pool_lock:
+        if _pg_pool is not None:
+            try:
+                _pg_pool.close()
+            except Exception:
+                pass
+            _pg_pool = None
+
+atexit.register(close_db_pool)
+
+def _bind_sqlite_placeholders(sql):
+    """Map PostgreSQL %s bind parameters outside string literals to SQLite ? placeholders."""
+    out = []
+    in_single = False
+    i = 0
+    length = len(sql)
+    while i < length:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single and i + 1 < length and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single = not in_single
+        elif not in_single and ch == '%' and i + 1 < length and sql[i + 1] == 's':
+            out.append('?')
+            i += 2
+            continue
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+def _normalize_pg_row(row):
+    if row is None:
+        return None
+    out = {}
+    for k, v in row.items():
+        if isinstance(v, datetime):
+            utc_dt = v.astimezone(timezone.utc) if v.tzinfo else v
+            out[k] = utc_dt.strftime('%Y-%m-%d %H:%M:%S')
+        elif isinstance(v, memoryview):
+            out[k] = bytes(v)
+        else:
+            out[k] = v
+    return out
+
+class PgCursor:
+    def __init__(self, cur):
+        self._cur = cur
+
+    def execute(self, sql, params=()):
+        self._cur.execute(sql, params or ())
+        return self
+
+    def fetchone(self):
+        return _normalize_pg_row(self._cur.fetchone())
+
+    def fetchall(self):
+        return [_normalize_pg_row(r) for r in self._cur.fetchall()]
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+    def close(self):
+        self._cur.close()
+
+class PgConnection:
+    def __init__(self, pool_ctx):
+        self._pool_ctx = pool_ctx
+        self._conn = pool_ctx.__enter__()
+        self._closed = False
+
+    def cursor(self):
+        return PgCursor(self._conn.cursor())
+
+    def execute(self, sql, params=()):
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self):
+        if not self._closed:
+            self._conn.commit()
+
+    def rollback(self):
+        if not self._closed:
+            self._conn.rollback()
+
+    def close(self, exc_type=None, exc_val=None, exc_tb=None):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if exc_type is not None:
+                self._conn.rollback()
+        finally:
+            self._pool_ctx.__exit__(exc_type, exc_val, exc_tb)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if exc_type is not None:
+                self.rollback()
+            else:
+                self.commit()
+        finally:
+            self.close(exc_type, exc_val, exc_tb)
+
+class SqliteCursor:
+    def __init__(self, cur):
+        self._cur = cur
+
+    def execute(self, sql, params=()):
+        self._cur.execute(_bind_sqlite_placeholders(sql), params or ())
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+    def close(self):
+        self._cur.close()
+
+class SqliteConnection:
+    def __init__(self, db_path):
+        self._conn = sqlite3.connect(db_path, timeout=30.0)
+        self._conn.row_factory = sqlite3.Row
+        self._closed = False
+
+    def cursor(self):
+        return SqliteCursor(self._conn.cursor())
+
+    def execute(self, sql, params=()):
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self):
+        if not self._closed:
+            self._conn.commit()
+
+    def rollback(self):
+        if not self._closed:
+            self._conn.rollback()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if exc_type is not None:
+                self.rollback()
+            else:
+                self.commit()
+        finally:
+            self.close()
+
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    if USE_POSTGRES:
+        pool = _get_pg_pool()
+        return PgConnection(pool.connection())
+    return SqliteConnection(DB_PATH)
+
+def _init_postgres_schema(cursor):
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            email TEXT UNIQUE NOT NULL,
+            username TEXT UNIQUE,
+            name TEXT NOT NULL,
+            avatar TEXT DEFAULT 'avatar_1',
+            about TEXT DEFAULT 'Hey there! I am using ChatPulse',
+            is_private INTEGER DEFAULT 0,
+            read_receipts INTEGER DEFAULT 1,
+            status TEXT DEFAULT 'online',
+            is_online INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+        )
+    ''')
+    cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT")
+    cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_private INTEGER DEFAULT 0")
+    cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS read_receipts INTEGER DEFAULT 1")
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS otps (
+            email TEXT PRIMARY KEY,
+            otp TEXT NOT NULL,
+            expires_at TIMESTAMP NOT NULL
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS connect_requests (
+            id TEXT PRIMARY KEY,
+            sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            receiver_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+            UNIQUE(sender_id, receiver_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS blocked_users (
+            blocker_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            blocked_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+            PRIMARY KEY (blocker_id, blocked_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS pinned_chats (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            other_id TEXT NOT NULL,
+            pinned_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+            PRIMARY KEY (user_id, other_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS groups (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            avatar TEXT DEFAULT '👥',
+            admin_id TEXT NOT NULL,
+            admin_only_messages INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS group_members (
+            group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            joined_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+            PRIMARY KEY (group_id, user_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS group_member_reads (
+            group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            last_read_at TIMESTAMP DEFAULT '1970-01-01 00:00:00',
+            PRIMARY KEY (group_id, user_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            chat_id TEXT NOT NULL,
+            sender_id TEXT NOT NULL,
+            receiver_id TEXT NOT NULL,
+            group_id TEXT,
+            text TEXT NOT NULL,
+            msg_type TEXT DEFAULT 'text',
+            media_url TEXT,
+            file_size BIGINT DEFAULT 0,
+            duration INTEGER,
+            reactions TEXT DEFAULT '{}',
+            is_read INTEGER DEFAULT 0,
+            is_edited INTEGER DEFAULT 0,
+            is_unsent INTEGER DEFAULT 0,
+            is_forwarded INTEGER DEFAULT 0,
+            deleted_by_sender INTEGER DEFAULT 0,
+            deleted_by_receiver INTEGER DEFAULT 0,
+            reply_to_id TEXT,
+            reply_to_text TEXT,
+            reply_to_sender TEXT,
+            reply_to_type TEXT,
+            created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+            updated_at TIMESTAMP
+        )
+    ''')
+    for alter_stmt in [
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_edited INTEGER DEFAULT 0",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_unsent INTEGER DEFAULT 0",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_forwarded INTEGER DEFAULT 0",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_by_sender INTEGER DEFAULT 0",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS deleted_by_receiver INTEGER DEFAULT 0",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_id TEXT",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_text TEXT",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_sender TEXT",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_type TEXT",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS group_id TEXT",
+        "ALTER TABLE messages ADD COLUMN IF NOT EXISTS file_size BIGINT DEFAULT 0",
+    ]:
+        cursor.execute(alter_stmt)
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS group_deleted_messages (
+            message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            PRIMARY KEY (message_id, user_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS notifications (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            type TEXT DEFAULT 'info',
+            ref_id TEXT,
+            is_read INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS calls (
+            id TEXT PRIMARY KEY,
+            caller_id TEXT NOT NULL,
+            caller_name TEXT NOT NULL,
+            caller_avatar TEXT NOT NULL,
+            receiver_id TEXT NOT NULL,
+            receiver_name TEXT NOT NULL,
+            receiver_avatar TEXT NOT NULL,
+            call_type TEXT NOT NULL,
+            status TEXT NOT NULL,
+            duration INTEGER DEFAULT 0,
+            deleted_by_caller INTEGER DEFAULT 0,
+            deleted_by_receiver INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+        )
+    ''')
+    cursor.execute("ALTER TABLE calls ADD COLUMN IF NOT EXISTS deleted_by_caller INTEGER DEFAULT 0")
+    cursor.execute("ALTER TABLE calls ADD COLUMN IF NOT EXISTS deleted_by_receiver INTEGER DEFAULT 0")
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS media_files (
+            filename TEXT PRIMARY KEY,
+            content_type TEXT NOT NULL,
+            data BYTEA NOT NULL,
+            size BIGINT DEFAULT 0,
+            created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+        )
+    ''')
+
+    for idx_stmt in [
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email))",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username)) WHERE username IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages (chat_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_sender_receiver ON messages (sender_id, receiver_id)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_group_created ON messages (group_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications (user_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_calls_caller_created ON calls (caller_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_calls_receiver_created ON calls (receiver_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_connect_requests_receiver_status ON connect_requests (receiver_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id)",
+    ]:
+        cursor.execute(idx_stmt)
+
+def _init_sqlite_schema(cursor):
+    cursor._cur.execute("PRAGMA journal_mode=WAL")
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            email TEXT UNIQUE NOT NULL,
+            username TEXT UNIQUE,
+            name TEXT NOT NULL,
+            avatar TEXT DEFAULT 'avatar_1',
+            about TEXT DEFAULT 'Hey there! I am using ChatPulse',
+            is_private INTEGER DEFAULT 0,
+            read_receipts INTEGER DEFAULT 1,
+            status TEXT DEFAULT 'online',
+            is_online INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    cursor._cur.execute("PRAGMA table_info(users)")
+    cols = [r['name'] for r in cursor._cur.fetchall()]
+    if 'username' not in cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN username TEXT")
+    if 'is_private' not in cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN is_private INTEGER DEFAULT 0")
+    if 'read_receipts' not in cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN read_receipts INTEGER DEFAULT 1")
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS otps (
+            email TEXT PRIMARY KEY,
+            otp TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS connect_requests (
+            id TEXT PRIMARY KEY,
+            sender_id TEXT NOT NULL,
+            receiver_id TEXT NOT NULL,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(sender_id, receiver_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS blocked_users (
+            blocker_id TEXT NOT NULL,
+            blocked_id TEXT NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (blocker_id, blocked_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS pinned_chats (
+            user_id TEXT NOT NULL,
+            other_id TEXT NOT NULL,
+            pinned_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, other_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS groups (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            avatar TEXT DEFAULT '👥',
+            admin_id TEXT NOT NULL,
+            admin_only_messages INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS group_members (
+            group_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            joined_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (group_id, user_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS group_member_reads (
+            group_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            last_read_at TEXT DEFAULT '1970-01-01 00:00:00',
+            PRIMARY KEY (group_id, user_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            chat_id TEXT NOT NULL,
+            sender_id TEXT NOT NULL,
+            receiver_id TEXT NOT NULL,
+            group_id TEXT,
+            text TEXT NOT NULL,
+            msg_type TEXT DEFAULT 'text',
+            media_url TEXT,
+            file_size INTEGER DEFAULT 0,
+            duration INTEGER,
+            reactions TEXT DEFAULT '{}',
+            is_read INTEGER DEFAULT 0,
+            is_edited INTEGER DEFAULT 0,
+            is_unsent INTEGER DEFAULT 0,
+            is_forwarded INTEGER DEFAULT 0,
+            deleted_by_sender INTEGER DEFAULT 0,
+            deleted_by_receiver INTEGER DEFAULT 0,
+            reply_to_id TEXT,
+            reply_to_text TEXT,
+            reply_to_sender TEXT,
+            reply_to_type TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT
+        )
+    ''')
+    cursor._cur.execute("PRAGMA table_info(messages)")
+    msg_cols = [r['name'] for r in cursor._cur.fetchall()]
+    for col_name, col_def in [
+        ('is_edited', 'INTEGER DEFAULT 0'),
+        ('is_unsent', 'INTEGER DEFAULT 0'),
+        ('is_forwarded', 'INTEGER DEFAULT 0'),
+        ('updated_at', 'TEXT'),
+        ('deleted_by_sender', 'INTEGER DEFAULT 0'),
+        ('deleted_by_receiver', 'INTEGER DEFAULT 0'),
+        ('reply_to_id', 'TEXT'),
+        ('reply_to_text', 'TEXT'),
+        ('reply_to_sender', 'TEXT'),
+        ('reply_to_type', 'TEXT'),
+        ('group_id', 'TEXT'),
+        ('file_size', 'INTEGER DEFAULT 0'),
+    ]:
+        if col_name not in msg_cols:
+            cursor.execute(f"ALTER TABLE messages ADD COLUMN {col_name} {col_def}")
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS group_deleted_messages (
+            message_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            PRIMARY KEY (message_id, user_id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS notifications (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            type TEXT DEFAULT 'info',
+            ref_id TEXT,
+            is_read INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS calls (
+            id TEXT PRIMARY KEY,
+            caller_id TEXT NOT NULL,
+            caller_name TEXT NOT NULL,
+            caller_avatar TEXT NOT NULL,
+            receiver_id TEXT NOT NULL,
+            receiver_name TEXT NOT NULL,
+            receiver_avatar TEXT NOT NULL,
+            call_type TEXT NOT NULL,
+            status TEXT NOT NULL,
+            duration INTEGER DEFAULT 0,
+            deleted_by_caller INTEGER DEFAULT 0,
+            deleted_by_receiver INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    cursor._cur.execute("PRAGMA table_info(calls)")
+    call_cols = [r['name'] for r in cursor._cur.fetchall()]
+    if 'deleted_by_caller' not in call_cols:
+        cursor.execute("ALTER TABLE calls ADD COLUMN deleted_by_caller INTEGER DEFAULT 0")
+    if 'deleted_by_receiver' not in call_cols:
+        cursor.execute("ALTER TABLE calls ADD COLUMN deleted_by_receiver INTEGER DEFAULT 0")
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS media_files (
+            filename TEXT PRIMARY KEY,
+            content_type TEXT NOT NULL,
+            data BLOB NOT NULL,
+            size INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    for idx_stmt in [
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email))",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username)) WHERE username IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages (chat_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_sender_receiver ON messages (sender_id, receiver_id)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_group_created ON messages (group_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications (user_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_calls_caller_created ON calls (caller_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_calls_receiver_created ON calls (receiver_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_connect_requests_receiver_status ON connect_requests (receiver_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id)",
+    ]:
+        cursor.execute(idx_stmt)
 
 def init_db():
     with get_db() as conn:
         cursor = conn.cursor()
-
-        # Users table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                email TEXT UNIQUE NOT NULL,
-                username TEXT UNIQUE,
-                name TEXT NOT NULL,
-                avatar TEXT DEFAULT 'avatar_1',
-                about TEXT DEFAULT 'Hey there! I am using ChatPulse',
-                is_private INTEGER DEFAULT 0,
-                status TEXT DEFAULT 'online',
-                is_online INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-
-        # Ensure columns exist if migrating from previous version
-        cursor.execute("PRAGMA table_info(users)")
-        cols = [r['name'] for r in cursor.fetchall()]
-        if 'username' not in cols:
-            cursor.execute("ALTER TABLE users ADD COLUMN username TEXT")
-        if 'is_private' not in cols:
-            cursor.execute("ALTER TABLE users ADD COLUMN is_private INTEGER DEFAULT 0")
-        if 'read_receipts' not in cols:
-            cursor.execute("ALTER TABLE users ADD COLUMN read_receipts INTEGER DEFAULT 1")
-
-        # OTPs table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS otps (
-                email TEXT PRIMARY KEY,
-                otp TEXT NOT NULL,
-                expires_at TIMESTAMP NOT NULL
-            )
-        ''')
-
-        # Follow/Message requests (for Instagram-style private accounts)
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS connect_requests (
-                id TEXT PRIMARY KEY,
-                sender_id TEXT NOT NULL,
-                receiver_id TEXT NOT NULL,
-                status TEXT DEFAULT 'pending',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(sender_id, receiver_id)
-            )
-        ''')
-
-        # Blocked users table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS blocked_users (
-                blocker_id TEXT NOT NULL,
-                blocked_id TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (blocker_id, blocked_id)
-            )
-        ''')
-
-        # Pinned chats table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS pinned_chats (
-                user_id TEXT NOT NULL,
-                other_id TEXT NOT NULL,
-                pinned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (user_id, other_id)
-            )
-        ''')
-
-        # Messages table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS messages (
-                id TEXT PRIMARY KEY,
-                chat_id TEXT NOT NULL,
-                sender_id TEXT NOT NULL,
-                receiver_id TEXT NOT NULL,
-                text TEXT NOT NULL,
-                msg_type TEXT DEFAULT 'text',
-                media_url TEXT,
-                duration INTEGER,
-                reactions TEXT DEFAULT '{}',
-                is_read INTEGER DEFAULT 0,
-                is_edited INTEGER DEFAULT 0,
-                is_unsent INTEGER DEFAULT 0,
-                is_forwarded INTEGER DEFAULT 0,
-                deleted_by_sender INTEGER DEFAULT 0,
-                deleted_by_receiver INTEGER DEFAULT 0,
-                reply_to_id TEXT,
-                reply_to_text TEXT,
-                reply_to_sender TEXT,
-                reply_to_type TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP
-            )
-        ''')
-
-        cursor.execute("PRAGMA table_info(messages)")
-        msg_cols = [r['name'] for r in cursor.fetchall()]
-        if 'is_edited' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN is_edited INTEGER DEFAULT 0")
-        if 'is_unsent' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN is_unsent INTEGER DEFAULT 0")
-        if 'is_forwarded' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN is_forwarded INTEGER DEFAULT 0")
-        if 'updated_at' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN updated_at TIMESTAMP")
-        if 'deleted_by_sender' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN deleted_by_sender INTEGER DEFAULT 0")
-        if 'deleted_by_receiver' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN deleted_by_receiver INTEGER DEFAULT 0")
-        if 'reply_to_id' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN reply_to_id TEXT")
-        if 'reply_to_text' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN reply_to_text TEXT")
-        if 'reply_to_sender' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN reply_to_sender TEXT")
-        if 'reply_to_type' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN reply_to_type TEXT")
-        if 'group_id' not in msg_cols:
-            cursor.execute("ALTER TABLE messages ADD COLUMN group_id TEXT")
-
-        # Groups tables
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS groups (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                avatar TEXT DEFAULT '👥',
-                admin_id TEXT NOT NULL,
-                admin_only_messages INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS group_members (
-                group_id TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (group_id, user_id)
-            )
-        ''')
-
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS group_member_reads (
-                group_id TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                last_read_at TEXT DEFAULT '1970-01-01 00:00:00',
-                PRIMARY KEY (group_id, user_id)
-            )
-        ''')
-
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS group_deleted_messages (
-                message_id TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                PRIMARY KEY (message_id, user_id)
-            )
-        ''')
-
-        # Notifications table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS notifications (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                body TEXT NOT NULL,
-                type TEXT DEFAULT 'info',
-                ref_id TEXT,
-                is_read INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-
-        # Calls table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS calls (
-                id TEXT PRIMARY KEY,
-                caller_id TEXT NOT NULL,
-                caller_name TEXT NOT NULL,
-                caller_avatar TEXT NOT NULL,
-                receiver_id TEXT NOT NULL,
-                receiver_name TEXT NOT NULL,
-                receiver_avatar TEXT NOT NULL,
-                call_type TEXT NOT NULL,
-                status TEXT NOT NULL,
-                duration INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-
+        if USE_POSTGRES:
+            _init_postgres_schema(cursor)
+        else:
+            _init_sqlite_schema(cursor)
         conn.commit()
 
-init_db()
+if not USE_POSTGRES or os.environ.get('SKIP_INIT_DB_ON_IMPORT', '').lower() != 'true':
+    init_db()
+
+def save_media_file(filename, content_type, data_bytes):
+    os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    with open(file_path, 'wb') as f:
+        f.write(data_bytes)
+    with get_db() as conn:
+        conn.execute('''
+            INSERT INTO media_files (filename, content_type, data, size)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (filename) DO UPDATE
+            SET content_type = EXCLUDED.content_type,
+                data = EXCLUDED.data,
+                size = EXCLUDED.size
+        ''', (filename, content_type or 'application/octet-stream', data_bytes, len(data_bytes)))
+        conn.commit()
+    return len(data_bytes)
 
 
 # -------------------------------------------------------------
@@ -298,7 +760,28 @@ def send_real_email_otp(recipient_email, otp_code, custom_cfg=None):
     api_key = os.environ.get('BREVO_API_KEY', '').strip()
 
     if not api_key:
-        err = "Brevo API key is missing. Configure BREVO_API_KEY in Render."
+        cfg = custom_cfg or get_smtp_config()
+        if cfg.get('is_configured'):
+            try:
+                msg = MIMEMultipart('alternative')
+                msg['Subject'] = f"{otp_code} is your ChatPulse verification code"
+                msg['From'] = f"ChatPulse <{cfg['email']}>"
+                msg['To'] = recipient_email
+                smtp_html = f"<div style='font-family:Arial,sans-serif;padding:20px;'><h2>ChatPulse</h2><p>Your verification code is: <strong style='font-size:24px;letter-spacing:4px;'>{otp_code}</strong></p><p>Valid for 5 minutes.</p></div>"
+                msg.attach(MIMEText(smtp_html, 'html'))
+                if cfg['use_ssl'] or cfg['port'] == 465:
+                    server = smtplib.SMTP_SSL(cfg['server'], cfg['port'], timeout=12)
+                else:
+                    server = smtplib.SMTP(cfg['server'], cfg['port'], timeout=12)
+                    server.starttls()
+                server.login(cfg['email'], cfg['password'])
+                server.sendmail(cfg['email'], recipient_email, msg.as_string())
+                server.quit()
+                return True, None
+            except Exception as e:
+                return False, f"Failed to send email via SMTP: {e}"
+
+        err = "Email service is not configured. Set BREVO_API_KEY or SMTP credentials."
         print(f"[EMAIL BLOCKED] {err}")
         return False, err
 
@@ -379,6 +862,25 @@ def send_real_email_otp(recipient_email, otp_code, custom_cfg=None):
         return False, err
 
 
+def normalize_email(raw_email):
+    return (raw_email or '').strip().lower()
+
+def parse_optional_int(val):
+    if val is None or val == '':
+        return None
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError):
+        return None
+
+def parse_int_or_zero(val):
+    if val is None or val == '':
+        return 0
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError):
+        return 0
+
 def get_chat_id(u1, u2):
     return "_".join(sorted([u1, u2]))
 
@@ -388,12 +890,12 @@ def get_block_flags(conn, user_id, other_id):
         return False, False
 
     b1 = conn.execute(
-        'SELECT 1 FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?',
+        'SELECT 1 FROM blocked_users WHERE blocker_id = %s AND blocked_id = %s',
         (user_id, other_id)
     ).fetchone()
 
     b2 = conn.execute(
-        'SELECT 1 FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?',
+        'SELECT 1 FROM blocked_users WHERE blocker_id = %s AND blocked_id = %s',
         (other_id, user_id)
     ).fetchone()
 
@@ -409,8 +911,8 @@ def get_connection_status(conn, user_id, other_id):
 
     req = conn.execute('''
         SELECT status, sender_id FROM connect_requests
-        WHERE (sender_id = ? AND receiver_id = ?)
-        OR (sender_id = ? AND receiver_id = ?)
+        WHERE (sender_id = %s AND receiver_id = %s)
+        OR (sender_id = %s AND receiver_id = %s)
     ''', (user_id, other_id, other_id, user_id)).fetchone()
 
     return req['status'] if req else 'none'
@@ -431,7 +933,7 @@ def can_communicate(conn, sender_id, receiver_id):
         return False, 'You cannot message or call this user.'
 
     receiver = conn.execute(
-        'SELECT is_private FROM users WHERE id = ?',
+        'SELECT is_private FROM users WHERE id = %s',
         (receiver_id,)
     ).fetchone()
 
@@ -452,24 +954,24 @@ def get_communicated_users(conn, user_id):
         SELECT DISTINCT u.id, u.email, u.username, u.name, u.avatar,
         u.about, u.is_private, u.status, u.is_online
         FROM users u
-        WHERE u.id != ? AND (
+        WHERE u.id != %s AND (
             u.id IN (
                 SELECT receiver_id FROM messages
-                WHERE sender_id = ? AND group_id IS NULL
+                WHERE sender_id = %s AND group_id IS NULL
                 AND is_unsent = 0 AND deleted_by_sender = 0
             )
             OR u.id IN (
                 SELECT sender_id FROM messages
-                WHERE receiver_id = ? AND group_id IS NULL
+                WHERE receiver_id = %s AND group_id IS NULL
                 AND is_unsent = 0 AND deleted_by_receiver = 0
             )
             OR u.id IN (
                 SELECT receiver_id FROM connect_requests
-                WHERE sender_id = ? AND status = 'accepted'
+                WHERE sender_id = %s AND status = 'accepted'
             )
             OR u.id IN (
                 SELECT sender_id FROM connect_requests
-                WHERE receiver_id = ? AND status = 'accepted'
+                WHERE receiver_id = %s AND status = 'accepted'
             )
         )
         ORDER BY LOWER(u.name) ASC
@@ -505,7 +1007,7 @@ def create_notification(
     conn.execute('''
         INSERT INTO notifications
         (id, user_id, title, body, type, ref_id, is_read, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+        VALUES (%s, %s, %s, %s, %s, %s, 0, %s)
     ''', (
         nid, target_user_id, title, body, ntype, ref_id, now
     ))
@@ -530,25 +1032,47 @@ def index():
 
 @app.route('/healthz')
 def healthz():
-    return jsonify({'status': 'ok'}), 200
+    return jsonify({
+        'status': 'ok',
+        'database': 'postgresql' if USE_POSTGRES else 'sqlite'
+    }), 200
 
 @app.route('/static/uploads/<path:filename>')
 def serve_uploaded_file(filename):
-    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    if os.path.isfile(file_path):
+        return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+
+    with get_db() as conn:
+        row = conn.execute(
+            'SELECT content_type, data FROM media_files WHERE filename = %s',
+            (filename,)
+        ).fetchone()
+    if row and row['data']:
+        try:
+            os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+            with open(file_path, 'wb') as f:
+                f.write(bytes(row['data']))
+        except Exception:
+            pass
+        return send_file(io.BytesIO(bytes(row['data'])), mimetype=row['content_type'])
+
+    return jsonify({'error': 'File not found'}), 404
 
 # Send OTP
 @app.route('/api/auth/send-otp', methods=['POST'])
 def api_send_otp():
     data = request.get_json() or {}
-    email = data.get('email', '').strip().lower()
+    email = normalize_email(data.get('email'))
 
     if not email or '@' not in email or '.' not in email:
         return jsonify({'error': 'Please enter a valid email address'}), 400
 
     cfg = get_smtp_config()
-    if not cfg['is_configured']:
+    has_brevo = bool(os.environ.get('BREVO_API_KEY', '').strip())
+    if not has_brevo and not cfg['is_configured']:
         return jsonify({
-            'error': 'Email service is not configured on the server (.env).'
+            'error': 'Email service is not configured on the server (BREVO_API_KEY / SMTP).'
         }), 500
 
     otp = str(random.randint(100000, 999999))
@@ -556,8 +1080,11 @@ def api_send_otp():
 
     with get_db() as conn:
         conn.execute('''
-            INSERT OR REPLACE INTO otps (email, otp, expires_at)
-            VALUES (?, ?, ?)
+            INSERT INTO otps (email, otp, expires_at)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (email) DO UPDATE
+            SET otp = EXCLUDED.otp,
+                expires_at = EXCLUDED.expires_at
         ''', (email, otp, expires_at.strftime('%Y-%m-%d %H:%M:%S')))
         conn.commit()
 
@@ -571,7 +1098,7 @@ def api_send_otp():
 
     # Delivery failed: remove the unsent OTP so login is strictly blocked
     with get_db() as conn:
-        conn.execute('DELETE FROM otps WHERE email = ?', (email,))
+        conn.execute('DELETE FROM otps WHERE LOWER(email) = %s', (email,))
         conn.commit()
 
     return jsonify({
@@ -582,20 +1109,20 @@ def api_send_otp():
 @app.route('/api/auth/verify-otp', methods=['POST'])
 def api_verify_otp():
     data = request.get_json() or {}
-    email = data.get('email', '').strip().lower()
-    otp = data.get('otp', '').strip()
+    email = normalize_email(data.get('email'))
+    otp = (data.get('otp') or '').strip()
 
     if not email or not otp:
         return jsonify({'error': 'Email and 6-digit OTP code are required'}), 400
 
     with get_db() as conn:
-        row = conn.execute('SELECT * FROM otps WHERE email = ?', (email,)).fetchone()
+        row = conn.execute('SELECT * FROM otps WHERE LOWER(email) = %s', (email,)).fetchone()
         if not row:
             return jsonify({'error': 'No verification code was sent for this email. Please request a new code.'}), 400
 
         expires_at = datetime.strptime(row['expires_at'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
         if datetime.now(timezone.utc) > expires_at:
-            conn.execute('DELETE FROM otps WHERE email = ?', (email,))
+            conn.execute('DELETE FROM otps WHERE LOWER(email) = %s', (email,))
             conn.commit()
             return jsonify({'error': 'Verification code has expired. Please request a new one.'}), 400
 
@@ -603,32 +1130,37 @@ def api_verify_otp():
             return jsonify({'error': 'Incorrect verification code. Please check your email and try again.'}), 400
 
         # Delete verified OTP so it cannot be reused
-        conn.execute('DELETE FROM otps WHERE email = ?', (email,))
+        conn.execute('DELETE FROM otps WHERE LOWER(email) = %s', (email,))
 
-        # Check existing user
-        user = conn.execute('SELECT * FROM users WHERE email = ?', (email,)).fetchone()
+        # Check existing user by normalized email
+        user = conn.execute('SELECT * FROM users WHERE LOWER(email) = %s', (email,)).fetchone()
         is_new_user = False
         if not user:
             is_new_user = True
             user_id = str(uuid.uuid4())
-            base_name = email.split('@')[0].capitalize()
-            username = email.split('@')[0].lower().replace('.', '_')
+            local_part = email.split('@')[0]
+            base_name = local_part.capitalize() or 'User'
+            username = normalize_username(local_part.replace('.', '_'))
+            if len(username) < 3:
+                username = f"user_{uuid.uuid4().hex[:6]}"
 
-            # Ensure unique username
-            existing = conn.execute('SELECT id FROM users WHERE username = ?', (username,)).fetchone()
+            # Ensure unique username (case-insensitive)
+            existing = conn.execute('SELECT id FROM users WHERE LOWER(username) = %s', (username,)).fetchone()
             if existing:
                 username = f"{username}_{random.randint(100, 999)}"
 
             conn.execute('''
                 INSERT INTO users (id, email, username, name, avatar, about, is_private, status, is_online)
-                VALUES (?, ?, ?, ?, 'avatar_1', 'Hey there! I am using ChatPulse', 0, 'online', 1)
+                VALUES (%s, %s, %s, %s, 'avatar_1', 'Hey there! I am using ChatPulse', 0, 'online', 1)
             ''', (user_id, email, username, base_name))
-            user = conn.execute('SELECT * FROM users WHERE id = ?', (user_id,)).fetchone()
+            user = conn.execute('SELECT * FROM users WHERE id = %s', (user_id,)).fetchone()
         else:
-            conn.execute('UPDATE users SET is_online = 1 WHERE id = ?', (user['id'],))
+            conn.execute('UPDATE users SET is_online = 1 WHERE id = %s', (user['id'],))
+            user = conn.execute('SELECT * FROM users WHERE id = %s', (user['id'],)).fetchone()
         conn.commit()
 
     user_dict = dict(user)
+    session.permanent = True
     session['user_id'] = user_dict['id']
     return jsonify({
         'success': True,
@@ -644,7 +1176,7 @@ def api_me():
         return jsonify({'user': None})
 
     with get_db() as conn:
-        user = conn.execute('SELECT * FROM users WHERE id = ?', (user_id,)).fetchone()
+        user = conn.execute('SELECT * FROM users WHERE id = %s', (user_id,)).fetchone()
         if not user:
             session.pop('user_id', None)
             return jsonify({'user': None})
@@ -656,7 +1188,7 @@ def api_logout():
     user_id = session.get('user_id')
     if user_id:
         with get_db() as conn:
-            conn.execute('UPDATE users SET is_online = 0 WHERE id = ?', (user_id,))
+            conn.execute('UPDATE users SET is_online = 0 WHERE id = %s', (user_id,))
             conn.commit()
     session.pop('user_id', None)
     return jsonify({'success': True})
@@ -682,7 +1214,7 @@ def api_check_username():
 
     with get_db() as conn:
         existing = conn.execute(
-            'SELECT id FROM users WHERE LOWER(username) = ? AND id != ?',
+            'SELECT id FROM users WHERE LOWER(username) = %s AND id != %s',
             (clean_username, user_id or '')
         ).fetchone()
 
@@ -718,28 +1250,28 @@ def api_update_profile():
             if len(clean_username) < 3:
                 return jsonify({'error': 'Username must be at least 3 characters (letters, numbers, _ or .)'}), 400
             existing = cursor.execute(
-                'SELECT id FROM users WHERE LOWER(username) = ? AND id != ?',
+                'SELECT id FROM users WHERE LOWER(username) = %s AND id != %s',
                 (clean_username, user_id)
             ).fetchone()
             if existing:
                 return jsonify({'error': f'@{clean_username} is already taken. Please choose another unique username.'}), 400
-            cursor.execute('UPDATE users SET username = ? WHERE id = ?', (clean_username, user_id))
+            cursor.execute('UPDATE users SET username = %s WHERE id = %s', (clean_username, user_id))
 
         if name:
-            cursor.execute('UPDATE users SET name = ? WHERE id = ?', (name.strip(), user_id))
+            cursor.execute('UPDATE users SET name = %s WHERE id = %s', (name.strip(), user_id))
         if about is not None:
-            cursor.execute('UPDATE users SET about = ? WHERE id = ?', (about.strip(), user_id))
+            cursor.execute('UPDATE users SET about = %s WHERE id = %s', (about.strip(), user_id))
         if avatar:
-            cursor.execute('UPDATE users SET avatar = ? WHERE id = ?', (avatar, user_id))
+            cursor.execute('UPDATE users SET avatar = %s WHERE id = %s', (avatar, user_id))
         if status:
-            cursor.execute('UPDATE users SET status = ? WHERE id = ?', (status, user_id))
+            cursor.execute('UPDATE users SET status = %s WHERE id = %s', (status, user_id))
         if is_private is not None:
-            cursor.execute('UPDATE users SET is_private = ? WHERE id = ?', (1 if is_private else 0, user_id))
+            cursor.execute('UPDATE users SET is_private = %s WHERE id = %s', (1 if is_private else 0, user_id))
         if read_receipts is not None:
-            cursor.execute('UPDATE users SET read_receipts = ? WHERE id = ?', (1 if read_receipts else 0, user_id))
+            cursor.execute('UPDATE users SET read_receipts = %s WHERE id = %s', (1 if read_receipts else 0, user_id))
 
         conn.commit()
-        user = cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,)).fetchone()
+        user = cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,)).fetchone()
         user_dict = dict(user)
 
     socketio.emit('user_profile_updated', user_dict)
@@ -765,29 +1297,31 @@ def api_upload_avatar():
 
     out_ext = 'gif' if ext == 'gif' else ('png' if ext == 'png' else 'jpg')
     filename = f"avatar_{uuid.uuid4().hex[:12]}.{out_ext}"
-    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    out_buf = io.BytesIO()
 
     try:
         if out_ext == 'gif':
             file.seek(0)
-            file.save(file_path)
+            out_buf.write(file.read())
         else:
             img = Image.open(file.stream)
             img = ImageOps.exif_transpose(img)
             img.thumbnail((600, 600))
             if out_ext == 'jpg' and img.mode in ('RGBA', 'P', 'LA'):
                 img = img.convert('RGB')
-            img.save(file_path, quality=90)
+            img.save(out_buf, format='PNG' if out_ext == 'png' else 'JPEG', quality=90)
     except Exception:
         file.seek(0)
-        file.save(file_path)
+        out_buf = io.BytesIO(file.read())
 
+    content_type = 'image/gif' if out_ext == 'gif' else ('image/png' if out_ext == 'png' else 'image/jpeg')
+    save_media_file(filename, content_type, out_buf.getvalue())
     avatar_url = f"/static/uploads/{filename}"
 
     with get_db() as conn:
-        conn.execute('UPDATE users SET avatar = ? WHERE id = ?', (avatar_url, user_id))
+        conn.execute('UPDATE users SET avatar = %s WHERE id = %s', (avatar_url, user_id))
         conn.commit()
-        user = conn.execute('SELECT * FROM users WHERE id = ?', (user_id,)).fetchone()
+        user = conn.execute('SELECT * FROM users WHERE id = %s', (user_id,)).fetchone()
         user_dict = dict(user)
 
     socketio.emit('user_profile_updated', user_dict)
@@ -801,7 +1335,7 @@ def api_get_qrcode():
         return jsonify({'error': 'User ID required'}), 400
 
     with get_db() as conn:
-        user = conn.execute('SELECT id, name, username, email FROM users WHERE id = ?', (user_id,)).fetchone()
+        user = conn.execute('SELECT id, name, username, email FROM users WHERE id = %s', (user_id,)).fetchone()
         if not user:
             return jsonify({'error': 'User not found'}), 404
 
@@ -837,7 +1371,7 @@ def api_create_qrcode_file():
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        user = conn.execute('SELECT id, name, username FROM users WHERE id = ?', (user_id,)).fetchone()
+        user = conn.execute('SELECT id, name, username FROM users WHERE id = %s', (user_id,)).fetchone()
         if not user:
             return jsonify({'error': 'User not found'}), 404
 
@@ -855,8 +1389,9 @@ def api_create_qrcode_file():
 
     img = qr.make_image(fill_color="#0f766e", back_color="white")
     filename = f"qr_{user_id[:8]}_{uuid.uuid4().hex[:6]}.png"
-    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-    img.save(file_path)
+    qr_buf = io.BytesIO()
+    img.save(qr_buf, format='PNG')
+    save_media_file(filename, 'image/png', qr_buf.getvalue())
 
     return jsonify({
         'success': True,
@@ -873,19 +1408,19 @@ def api_delete_account():
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        u = conn.execute('SELECT email FROM users WHERE id = ?', (user_id,)).fetchone()
+        u = conn.execute('SELECT email FROM users WHERE id = %s', (user_id,)).fetchone()
         if u:
-            conn.execute('DELETE FROM otps WHERE email = ?', (u['email'],))
-        conn.execute('DELETE FROM users WHERE id = ?', (user_id,))
-        conn.execute('DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?', (user_id, user_id))
-        conn.execute('DELETE FROM calls WHERE caller_id = ? OR receiver_id = ?', (user_id, user_id))
-        conn.execute('DELETE FROM connect_requests WHERE sender_id = ? OR receiver_id = ?', (user_id, user_id))
-        conn.execute('DELETE FROM blocked_users WHERE blocker_id = ? OR blocked_id = ?', (user_id, user_id))
-        conn.execute('DELETE FROM pinned_chats WHERE user_id = ? OR other_id = ?', (user_id, user_id))
-        conn.execute('DELETE FROM group_members WHERE user_id = ?', (user_id,))
-        conn.execute('DELETE FROM group_member_reads WHERE user_id = ?', (user_id,))
-        conn.execute('DELETE FROM group_deleted_messages WHERE user_id = ?', (user_id,))
-        conn.execute('DELETE FROM notifications WHERE user_id = ?', (user_id,))
+            conn.execute('DELETE FROM otps WHERE LOWER(email) = %s', (normalize_email(u['email']),))
+        conn.execute('DELETE FROM messages WHERE sender_id = %s OR receiver_id = %s', (user_id, user_id))
+        conn.execute('DELETE FROM calls WHERE caller_id = %s OR receiver_id = %s', (user_id, user_id))
+        conn.execute('DELETE FROM connect_requests WHERE sender_id = %s OR receiver_id = %s', (user_id, user_id))
+        conn.execute('DELETE FROM blocked_users WHERE blocker_id = %s OR blocked_id = %s', (user_id, user_id))
+        conn.execute('DELETE FROM pinned_chats WHERE user_id = %s OR other_id = %s', (user_id, user_id))
+        conn.execute('DELETE FROM group_members WHERE user_id = %s', (user_id,))
+        conn.execute('DELETE FROM group_member_reads WHERE user_id = %s', (user_id,))
+        conn.execute('DELETE FROM group_deleted_messages WHERE user_id = %s', (user_id,))
+        conn.execute('DELETE FROM notifications WHERE user_id = %s', (user_id,))
+        conn.execute('DELETE FROM users WHERE id = %s', (user_id,))
         conn.commit()
 
     session.pop('user_id', None)
@@ -907,11 +1442,24 @@ def api_upload():
 
     ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else 'dat'
     filename = f"{uuid.uuid4().hex}.{ext}"
-    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-    file.save(file_path)
+    raw_bytes = file.read()
+    guessed_type = file.mimetype or mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+    file_size = save_media_file(filename, guessed_type, raw_bytes)
 
     file_url = f"/static/uploads/{filename}"
-    return jsonify({'success': True, 'url': file_url})
+    return jsonify({'success': True, 'url': file_url, 'size': file_size})
+
+# Check communication permission before starting WebRTC calls or messages
+@app.route('/api/users/can-communicate/<target_id>')
+def api_can_communicate(target_id):
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'allowed': False, 'error': 'Unauthorized'}), 401
+    with get_db() as conn:
+        allowed, err = can_communicate(conn, user_id, target_id)
+    if not allowed:
+        return jsonify({'allowed': False, 'error': err}), 403
+    return jsonify({'allowed': True})
 
 # Search Users by Name, Username, or Email (Requires at least 2 characters, never lists all users)
 @app.route('/api/users/search')
@@ -927,10 +1475,10 @@ def api_search_users():
         users = conn.execute('''
             SELECT id, email, username, name, avatar, about, is_private, status, is_online
             FROM users
-            WHERE id != ? AND (
-                LOWER(name) LIKE ? OR
-                LOWER(username) LIKE ? OR
-                LOWER(email) LIKE ?
+            WHERE id != %s AND (
+                LOWER(name) LIKE %s OR
+                LOWER(username) LIKE %s OR
+                LOWER(email) LIKE %s
             )
             LIMIT 40
         ''', (user_id or '', f'%{clean_query}%', f'%{clean_query}%', f'%{clean_query}%')).fetchall()
@@ -974,7 +1522,7 @@ def api_forward_contacts():
             SELECT g.*
             FROM groups g
             JOIN group_members gm ON g.id = gm.group_id
-            WHERE gm.user_id = ?
+            WHERE gm.user_id = %s
             ORDER BY g.created_at DESC
         ''', (user_id,)).fetchall()
         groups = [dict(g) for g in group_rows]
@@ -991,7 +1539,7 @@ def api_get_user_profile(identifier):
         user = conn.execute('''
             SELECT id, email, username, name, avatar, about, is_private, status, is_online, read_receipts, created_at
             FROM users
-            WHERE id = ? OR LOWER(username) = ?
+            WHERE id = %s OR LOWER(username) = %s
         ''', (clean_id, clean_id.lower())).fetchone()
 
         if not user:
@@ -1017,7 +1565,7 @@ def api_get_blocked_users():
             SELECT u.id, u.name, u.username, u.avatar, u.about, b.created_at as blocked_at
             FROM blocked_users b
             JOIN users u ON b.blocked_id = u.id
-            WHERE b.blocker_id = ?
+            WHERE b.blocker_id = %s
             ORDER BY b.created_at DESC
         ''', (user_id,)).fetchall()
 
@@ -1032,7 +1580,14 @@ def api_block_user(target_id):
         return jsonify({'error': 'Cannot block yourself'}), 400
 
     with get_db() as conn:
-        conn.execute('INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id) VALUES (?, ?)', (user_id, target_id))
+        target = conn.execute('SELECT id FROM users WHERE id = %s', (target_id,)).fetchone()
+        if not target:
+            return jsonify({'error': 'User not found'}), 404
+        conn.execute('''
+            INSERT INTO blocked_users (blocker_id, blocked_id)
+            VALUES (%s, %s)
+            ON CONFLICT (blocker_id, blocked_id) DO NOTHING
+        ''', (user_id, target_id))
         conn.commit()
 
     socketio.emit('user_block_updated', {'blocker_id': user_id, 'blocked_id': target_id, 'is_blocked': True}, room=f"user_{user_id}")
@@ -1046,7 +1601,7 @@ def api_unblock_user(target_id):
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        conn.execute('DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?', (user_id, target_id))
+        conn.execute('DELETE FROM blocked_users WHERE blocker_id = %s AND blocked_id = %s', (user_id, target_id))
         conn.commit()
 
     socketio.emit('user_block_updated', {'blocker_id': user_id, 'blocked_id': target_id, 'is_blocked': False}, room=f"user_{user_id}")
@@ -1061,12 +1616,12 @@ def api_toggle_pin_chat(other_id):
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        existing = conn.execute('SELECT 1 FROM pinned_chats WHERE user_id = ? AND other_id = ?', (user_id, other_id)).fetchone()
+        existing = conn.execute('SELECT 1 FROM pinned_chats WHERE user_id = %s AND other_id = %s', (user_id, other_id)).fetchone()
         if existing:
-            conn.execute('DELETE FROM pinned_chats WHERE user_id = ? AND other_id = ?', (user_id, other_id))
+            conn.execute('DELETE FROM pinned_chats WHERE user_id = %s AND other_id = %s', (user_id, other_id))
             pinned = False
         else:
-            conn.execute('INSERT INTO pinned_chats (user_id, other_id) VALUES (?, ?)', (user_id, other_id))
+            conn.execute('INSERT INTO pinned_chats (user_id, other_id) VALUES (%s, %s)', (user_id, other_id))
             pinned = True
         conn.commit()
 
@@ -1085,16 +1640,24 @@ def api_send_connect_request():
         return jsonify({'error': 'Invalid target'}), 400
 
     with get_db() as conn:
+        target = conn.execute('SELECT id FROM users WHERE id = %s', (target_id,)).fetchone()
+        if not target:
+            return jsonify({'error': 'User not found'}), 404
         b_me, b_other = get_block_flags(conn, user_id, target_id)
         if b_me or b_other:
             return jsonify({'error': 'Cannot send request because this user is blocked'}), 403
 
         req_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
         conn.execute('''
-            INSERT OR REPLACE INTO connect_requests (id, sender_id, receiver_id, status)
-            VALUES (?, ?, ?, 'pending')
-        ''', (req_id, user_id, target_id))
-        sender = conn.execute('SELECT id, name, username, avatar FROM users WHERE id = ?', (user_id,)).fetchone()
+            INSERT INTO connect_requests (id, sender_id, receiver_id, status, created_at)
+            VALUES (%s, %s, %s, 'pending', %s)
+            ON CONFLICT (sender_id, receiver_id) DO UPDATE
+            SET id = EXCLUDED.id,
+                status = EXCLUDED.status,
+                created_at = EXCLUDED.created_at
+        ''', (req_id, user_id, target_id, now))
+        sender = conn.execute('SELECT id, name, username, avatar FROM users WHERE id = %s', (user_id,)).fetchone()
         notif = create_notification(
             conn, target_id,
             'New Message Request',
@@ -1126,9 +1689,9 @@ def api_respond_connect_request():
             conn.execute('''
                 UPDATE connect_requests
                 SET status = 'accepted'
-                WHERE sender_id = ? AND receiver_id = ?
+                WHERE sender_id = %s AND receiver_id = %s
             ''', (sender_id, user_id))
-            me = conn.execute('SELECT name, username FROM users WHERE id = ?', (user_id,)).fetchone()
+            me = conn.execute('SELECT name, username FROM users WHERE id = %s', (user_id,)).fetchone()
             notif = create_notification(
                 conn, sender_id,
                 'Request Accepted',
@@ -1138,11 +1701,12 @@ def api_respond_connect_request():
         else:
             conn.execute('''
                 DELETE FROM connect_requests
-                WHERE sender_id = ? AND receiver_id = ?
+                WHERE sender_id = %s AND receiver_id = %s
             ''', (sender_id, user_id))
         conn.commit()
 
-    socketio.emit('connect_request_updated', {'responder_id': user_id, 'action': action}, room=f"user_{sender_id}")
+    socketio.emit('connect_request_updated', {'responder_id': user_id, 'sender_id': sender_id, 'action': action}, room=f"user_{sender_id}")
+    socketio.emit('connect_request_updated', {'responder_id': user_id, 'sender_id': sender_id, 'action': action}, room=f"user_{user_id}")
     if notif:
         socketio.emit('new_notification', notif, room=f"user_{sender_id}")
     return jsonify({'success': True, 'action': action})
@@ -1158,7 +1722,7 @@ def api_get_pending_requests():
             SELECT cr.id, cr.sender_id, cr.created_at, u.name, u.username, u.avatar, u.about
             FROM connect_requests cr
             JOIN users u ON cr.sender_id = u.id
-            WHERE cr.receiver_id = ? AND cr.status = 'pending'
+            WHERE cr.receiver_id = %s AND cr.status = 'pending'
             ORDER BY cr.created_at DESC
         ''', (user_id,)).fetchall()
 
@@ -1176,13 +1740,13 @@ def api_get_notifications():
             SELECT cr.id, cr.sender_id, cr.created_at, u.name, u.username, u.avatar, u.about
             FROM connect_requests cr
             JOIN users u ON cr.sender_id = u.id
-            WHERE cr.receiver_id = ? AND cr.status = 'pending'
+            WHERE cr.receiver_id = %s AND cr.status = 'pending'
             ORDER BY cr.created_at DESC
         ''', (user_id,)).fetchall()
 
         notif_rows = conn.execute('''
             SELECT * FROM notifications
-            WHERE user_id = ?
+            WHERE user_id = %s
             ORDER BY created_at DESC
             LIMIT 50
         ''', (user_id,)).fetchall()
@@ -1203,7 +1767,7 @@ def api_mark_notifications_read():
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        conn.execute('UPDATE notifications SET is_read = 1 WHERE user_id = ?', (user_id,))
+        conn.execute('UPDATE notifications SET is_read = 1 WHERE user_id = %s', (user_id,))
         conn.commit()
     return jsonify({'success': True})
 
@@ -1232,15 +1796,23 @@ def api_create_group():
 
         conn.execute('''
             INSERT INTO groups (id, name, avatar, admin_id, admin_only_messages, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s)
         ''', (group_id, name, avatar, user_id, admin_only, now))
 
         all_members = [user_id] + member_ids
         for uid in all_members:
-            conn.execute('INSERT OR IGNORE INTO group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)', (group_id, uid, now))
-            conn.execute('INSERT OR IGNORE INTO group_member_reads (group_id, user_id, last_read_at) VALUES (?, ?, ?)', (group_id, uid, now))
+            conn.execute('''
+                INSERT INTO group_members (group_id, user_id, joined_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (group_id, user_id) DO NOTHING
+            ''', (group_id, uid, now))
+            conn.execute('''
+                INSERT INTO group_member_reads (group_id, user_id, last_read_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (group_id, user_id) DO NOTHING
+            ''', (group_id, uid, now))
 
-        admin_user = conn.execute('SELECT name FROM users WHERE id = ?', (user_id,)).fetchone()
+        admin_user = conn.execute('SELECT name FROM users WHERE id = %s', (user_id,)).fetchone()
         notifs_to_emit = []
         for uid in member_ids:
             n = create_notification(
@@ -1252,7 +1824,7 @@ def api_create_group():
             notifs_to_emit.append((uid, n))
 
         conn.commit()
-        group = dict(conn.execute('SELECT * FROM groups WHERE id = ?', (group_id,)).fetchone())
+        group = dict(conn.execute('SELECT * FROM groups WHERE id = %s', (group_id,)).fetchone())
 
     for sid in online_users.get(user_id, []):
         join_room(f"group_{group_id}", sid=sid, namespace='/')
@@ -1274,11 +1846,11 @@ def api_get_group_details(group_id):
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        member = conn.execute('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?', (group_id, user_id)).fetchone()
+        member = conn.execute('SELECT 1 FROM group_members WHERE group_id = %s AND user_id = %s', (group_id, user_id)).fetchone()
         if not member:
             return jsonify({'error': 'Not a group member'}), 403
 
-        group = conn.execute('SELECT * FROM groups WHERE id = ?', (group_id,)).fetchone()
+        group = conn.execute('SELECT * FROM groups WHERE id = %s', (group_id,)).fetchone()
         if not group:
             return jsonify({'error': 'Group not found'}), 404
 
@@ -1286,8 +1858,8 @@ def api_get_group_details(group_id):
             SELECT u.id, u.name, u.username, u.avatar, u.is_online
             FROM group_members gm
             JOIN users u ON gm.user_id = u.id
-            WHERE gm.group_id = ?
-            ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END, LOWER(u.name) ASC
+            WHERE gm.group_id = %s
+            ORDER BY CASE WHEN u.id = %s THEN 0 ELSE 1 END, LOWER(u.name) ASC
         ''', (group_id, group['admin_id'])).fetchall()
 
         g_dict = dict(group)
@@ -1308,18 +1880,18 @@ def api_update_group_settings(group_id):
 
     data = request.get_json() or {}
     with get_db() as conn:
-        group = conn.execute('SELECT * FROM groups WHERE id = ?', (group_id,)).fetchone()
+        group = conn.execute('SELECT * FROM groups WHERE id = %s', (group_id,)).fetchone()
         if not group:
             return jsonify({'error': 'Group not found'}), 404
         if group['admin_id'] != user_id:
             return jsonify({'error': 'Only the group admin can change group settings'}), 403
 
         if 'admin_only_messages' in data:
-            conn.execute('UPDATE groups SET admin_only_messages = ? WHERE id = ?', (1 if data['admin_only_messages'] else 0, group_id))
+            conn.execute('UPDATE groups SET admin_only_messages = %s WHERE id = %s', (1 if data['admin_only_messages'] else 0, group_id))
         if data.get('name', '').strip():
-            conn.execute('UPDATE groups SET name = ? WHERE id = ?', (data['name'].strip(), group_id))
+            conn.execute('UPDATE groups SET name = %s WHERE id = %s', (data['name'].strip(), group_id))
         conn.commit()
-        updated = dict(conn.execute('SELECT * FROM groups WHERE id = ?', (group_id,)).fetchone())
+        updated = dict(conn.execute('SELECT * FROM groups WHERE id = %s', (group_id,)).fetchone())
 
     socketio.emit('group_updated', {'group_id': group_id, 'group': updated}, room=f"group_{group_id}")
     return jsonify({'success': True, 'group': updated})
@@ -1335,7 +1907,7 @@ def api_add_group_members(group_id):
     now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
     with get_db() as conn:
-        group = conn.execute('SELECT * FROM groups WHERE id = ?', (group_id,)).fetchone()
+        group = conn.execute('SELECT * FROM groups WHERE id = %s', (group_id,)).fetchone()
         if not group:
             return jsonify({'error': 'Group not found'}), 404
         if group['admin_id'] != user_id:
@@ -1344,14 +1916,22 @@ def api_add_group_members(group_id):
         allowed_ids = {u['id'] for u in get_communicated_users(conn, user_id)}
         added = []
         notifs = []
-        admin_user = conn.execute('SELECT name FROM users WHERE id = ?', (user_id,)).fetchone()
+        admin_user = conn.execute('SELECT name FROM users WHERE id = %s', (user_id,)).fetchone()
 
         for uid in raw_ids:
             if uid in allowed_ids:
-                exists = conn.execute('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?', (group_id, uid)).fetchone()
+                exists = conn.execute('SELECT 1 FROM group_members WHERE group_id = %s AND user_id = %s', (group_id, uid)).fetchone()
                 if not exists:
-                    conn.execute('INSERT INTO group_members (group_id, user_id, joined_at) VALUES (?, ?, ?)', (group_id, uid, now))
-                    conn.execute('INSERT OR IGNORE INTO group_member_reads (group_id, user_id, last_read_at) VALUES (?, ?, ?)', (group_id, uid, now))
+                    conn.execute('''
+                        INSERT INTO group_members (group_id, user_id, joined_at)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (group_id, user_id) DO NOTHING
+                    ''', (group_id, uid, now))
+                    conn.execute('''
+                        INSERT INTO group_member_reads (group_id, user_id, last_read_at)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (group_id, user_id) DO NOTHING
+                    ''', (group_id, uid, now))
                     added.append(uid)
                     n = create_notification(
                         conn, uid,
@@ -1379,7 +1959,7 @@ def api_remove_group_member(group_id, target_id):
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        group = conn.execute('SELECT * FROM groups WHERE id = ?', (group_id,)).fetchone()
+        group = conn.execute('SELECT * FROM groups WHERE id = %s', (group_id,)).fetchone()
         if not group:
             return jsonify({'error': 'Group not found'}), 404
         if user_id != group['admin_id'] and user_id != target_id:
@@ -1387,7 +1967,7 @@ def api_remove_group_member(group_id, target_id):
         if target_id == group['admin_id']:
             return jsonify({'error': 'Admin cannot be removed'}), 400
 
-        conn.execute('DELETE FROM group_members WHERE group_id = ? AND user_id = ?', (group_id, target_id))
+        conn.execute('DELETE FROM group_members WHERE group_id = %s AND user_id = %s', (group_id, target_id))
         conn.commit()
 
     socketio.emit('group_updated', {'group_id': group_id}, room=f"group_{group_id}")
@@ -1402,13 +1982,15 @@ def api_get_group_messages(group_id):
 
     now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
     with get_db() as conn:
-        member = conn.execute('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?', (group_id, user_id)).fetchone()
+        member = conn.execute('SELECT 1 FROM group_members WHERE group_id = %s AND user_id = %s', (group_id, user_id)).fetchone()
         if not member:
             return jsonify({'error': 'Not a member', 'messages': []}), 403
 
         conn.execute('''
-            INSERT OR REPLACE INTO group_member_reads (group_id, user_id, last_read_at)
-            VALUES (?, ?, ?)
+            INSERT INTO group_member_reads (group_id, user_id, last_read_at)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (group_id, user_id) DO UPDATE
+            SET last_read_at = EXCLUDED.last_read_at
         ''', (group_id, user_id, now))
         conn.commit()
 
@@ -1416,8 +1998,8 @@ def api_get_group_messages(group_id):
             SELECT m.*, u.name as sender_name, u.avatar as sender_avatar
             FROM messages m
             LEFT JOIN users u ON m.sender_id = u.id
-            WHERE m.group_id = ? AND m.is_unsent != 1
-              AND m.id NOT IN (SELECT message_id FROM group_deleted_messages WHERE user_id = ?)
+            WHERE m.group_id = %s AND m.is_unsent != 1
+              AND m.id NOT IN (SELECT message_id FROM group_deleted_messages WHERE user_id = %s)
             ORDER BY m.created_at ASC
         ''', (group_id, user_id)).fetchall()
 
@@ -1430,10 +2012,14 @@ def api_clear_group_chat(group_id):
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        rows = conn.execute('SELECT id FROM messages WHERE group_id = ?', (group_id,)).fetchall()
+        rows = conn.execute('SELECT id FROM messages WHERE group_id = %s', (group_id,)).fetchall()
         for r in rows:
-            conn.execute('INSERT OR IGNORE INTO group_deleted_messages (message_id, user_id) VALUES (?, ?)', (r['id'], user_id))
-        conn.execute('DELETE FROM pinned_chats WHERE user_id = ? AND other_id = ?', (user_id, f"group:{group_id}"))
+            conn.execute('''
+                INSERT INTO group_deleted_messages (message_id, user_id)
+                VALUES (%s, %s)
+                ON CONFLICT (message_id, user_id) DO NOTHING
+            ''', (r['id'], user_id))
+        conn.execute('DELETE FROM pinned_chats WHERE user_id = %s AND other_id = %s', (user_id, f"group:{group_id}"))
         conn.commit()
 
     return jsonify({'success': True})
@@ -1450,18 +2036,18 @@ def api_get_chats():
         return jsonify({'chats': []})
 
     with get_db() as conn:
-        me = conn.execute('SELECT read_receipts FROM users WHERE id = ?', (user_id,)).fetchone()
+        me = conn.execute('SELECT read_receipts FROM users WHERE id = %s', (user_id,)).fetchone()
         my_read_receipts = bool(me['read_receipts']) if me and me['read_receipts'] is not None else True
 
         rows = conn.execute('''
             SELECT DISTINCT
-                CASE WHEN sender_id = ? THEN receiver_id ELSE sender_id END as other_id
+                CASE WHEN sender_id = %s THEN receiver_id ELSE sender_id END as other_id
             FROM messages
             WHERE group_id IS NULL
               AND is_unsent != 1
               AND (
-                (sender_id = ? AND deleted_by_sender = 0) OR
-                (receiver_id = ? AND deleted_by_receiver = 0)
+                (sender_id = %s AND deleted_by_sender = 0) OR
+                (receiver_id = %s AND deleted_by_receiver = 0)
               )
         ''', (user_id, user_id, user_id)).fetchall()
 
@@ -1470,7 +2056,7 @@ def api_get_chats():
             other_id = r['other_id']
             other_user = conn.execute('''
                 SELECT id, email, username, name, avatar, about, is_private, status, is_online, read_receipts
-                FROM users WHERE id = ?
+                FROM users WHERE id = %s
             ''', (other_id,)).fetchone()
 
             if not other_user:
@@ -1483,7 +2069,7 @@ def api_get_chats():
             other_dict['has_blocked_me'] = blocked_me
 
             pinned_row = conn.execute(
-                'SELECT pinned_at FROM pinned_chats WHERE user_id = ? AND other_id = ?',
+                'SELECT pinned_at FROM pinned_chats WHERE user_id = %s AND other_id = %s',
                 (user_id, other_id)
             ).fetchone()
 
@@ -1493,8 +2079,8 @@ def api_get_chats():
                 WHERE group_id IS NULL
                   AND is_unsent != 1
                   AND (
-                    (sender_id = ? AND receiver_id = ? AND deleted_by_sender = 0) OR
-                    (sender_id = ? AND receiver_id = ? AND deleted_by_receiver = 0)
+                    (sender_id = %s AND receiver_id = %s AND deleted_by_sender = 0) OR
+                    (sender_id = %s AND receiver_id = %s AND deleted_by_receiver = 0)
                   )
                 ORDER BY created_at DESC
                 LIMIT 1
@@ -1503,7 +2089,7 @@ def api_get_chats():
             unread_count = conn.execute('''
                 SELECT COUNT(*) as count
                 FROM messages
-                WHERE group_id IS NULL AND sender_id = ? AND receiver_id = ? AND is_read = 0 AND is_unsent = 0 AND deleted_by_receiver = 0
+                WHERE group_id IS NULL AND sender_id = %s AND receiver_id = %s AND is_read = 0 AND is_unsent = 0 AND deleted_by_receiver = 0
             ''', (other_id, user_id)).fetchone()['count']
 
             last_msg_dict = dict(last_msg) if last_msg else None
@@ -1525,18 +2111,18 @@ def api_get_chats():
             SELECT g.*, COALESCE(gr.last_read_at, '1970-01-01 00:00:00') as last_read_at
             FROM groups g
             JOIN group_members gm ON g.id = gm.group_id
-            LEFT JOIN group_member_reads gr ON g.id = gr.group_id AND gr.user_id = ?
-            WHERE gm.user_id = ?
+            LEFT JOIN group_member_reads gr ON g.id = gr.group_id AND gr.user_id = %s
+            WHERE gm.user_id = %s
         ''', (user_id, user_id)).fetchall()
 
         for g in group_rows:
             gid = g['id']
             g_dict = dict(g)
-            member_count = conn.execute('SELECT COUNT(*) as c FROM group_members WHERE group_id = ?', (gid,)).fetchone()['c']
+            member_count = conn.execute('SELECT COUNT(*) as c FROM group_members WHERE group_id = %s', (gid,)).fetchone()['c']
             g_dict['member_count'] = member_count
 
             pinned_row = conn.execute(
-                'SELECT pinned_at FROM pinned_chats WHERE user_id = ? AND other_id = ?',
+                'SELECT pinned_at FROM pinned_chats WHERE user_id = %s AND other_id = %s',
                 (user_id, f"group:{gid}")
             ).fetchone()
 
@@ -1544,8 +2130,8 @@ def api_get_chats():
                 SELECT m.text, m.msg_type, m.created_at, m.sender_id, m.is_edited, m.is_forwarded, m.is_unsent, u.name as sender_name
                 FROM messages m
                 LEFT JOIN users u ON m.sender_id = u.id
-                WHERE m.group_id = ? AND m.is_unsent != 1
-                  AND m.id NOT IN (SELECT message_id FROM group_deleted_messages WHERE user_id = ?)
+                WHERE m.group_id = %s AND m.is_unsent != 1
+                  AND m.id NOT IN (SELECT message_id FROM group_deleted_messages WHERE user_id = %s)
                 ORDER BY m.created_at DESC
                 LIMIT 1
             ''', (gid, user_id)).fetchone()
@@ -1553,9 +2139,9 @@ def api_get_chats():
             unread_count = conn.execute('''
                 SELECT COUNT(*) as count
                 FROM messages
-                WHERE group_id = ? AND sender_id != ? AND is_unsent = 0
-                  AND created_at > ?
-                  AND id NOT IN (SELECT message_id FROM group_deleted_messages WHERE user_id = ?)
+                WHERE group_id = %s AND sender_id != %s AND is_unsent = 0
+                  AND created_at > %s
+                  AND id NOT IN (SELECT message_id FROM group_deleted_messages WHERE user_id = %s)
             ''', (gid, user_id, g['last_read_at'], user_id)).fetchone()['count']
 
             last_msg_dict = dict(last_msg) if last_msg else None
@@ -1588,8 +2174,8 @@ def api_get_messages(other_id):
         return jsonify({'messages': []})
 
     with get_db() as conn:
-        me = conn.execute('SELECT read_receipts FROM users WHERE id = ?', (user_id,)).fetchone()
-        other = conn.execute('SELECT read_receipts FROM users WHERE id = ?', (other_id,)).fetchone()
+        me = conn.execute('SELECT read_receipts FROM users WHERE id = %s', (user_id,)).fetchone()
+        other = conn.execute('SELECT read_receipts FROM users WHERE id = %s', (other_id,)).fetchone()
         my_rr = bool(me['read_receipts']) if me and me['read_receipts'] is not None else True
         other_rr = bool(other['read_receipts']) if other and other['read_receipts'] is not None else True
         show_read_ticks = my_rr and other_rr
@@ -1598,7 +2184,7 @@ def api_get_messages(other_id):
         updated = conn.execute('''
             UPDATE messages
             SET is_read = 1
-            WHERE group_id IS NULL AND sender_id = ? AND receiver_id = ? AND is_read = 0 AND is_unsent = 0
+            WHERE group_id IS NULL AND sender_id = %s AND receiver_id = %s AND is_read = 0 AND is_unsent = 0
         ''', (other_id, user_id)).rowcount
         conn.commit()
 
@@ -1607,8 +2193,8 @@ def api_get_messages(other_id):
             WHERE group_id IS NULL
               AND is_unsent != 1
               AND (
-                (sender_id = ? AND receiver_id = ? AND deleted_by_sender = 0) OR
-                (sender_id = ? AND receiver_id = ? AND deleted_by_receiver = 0)
+                (sender_id = %s AND receiver_id = %s AND deleted_by_sender = 0) OR
+                (sender_id = %s AND receiver_id = %s AND deleted_by_receiver = 0)
               )
             ORDER BY created_at ASC
         ''', (user_id, other_id, other_id, user_id)).fetchall()
@@ -1633,14 +2219,14 @@ def api_clear_chat(other_id):
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        conn.execute('UPDATE messages SET deleted_by_sender = 1 WHERE group_id IS NULL AND sender_id = ? AND receiver_id = ?', (user_id, other_id))
-        conn.execute('UPDATE messages SET deleted_by_receiver = 1 WHERE group_id IS NULL AND receiver_id = ? AND sender_id = ?', (user_id, other_id))
-        conn.execute('DELETE FROM pinned_chats WHERE user_id = ? AND other_id = ?', (user_id, other_id))
+        conn.execute('UPDATE messages SET deleted_by_sender = 1 WHERE group_id IS NULL AND sender_id = %s AND receiver_id = %s', (user_id, other_id))
+        conn.execute('UPDATE messages SET deleted_by_receiver = 1 WHERE group_id IS NULL AND receiver_id = %s AND sender_id = %s', (user_id, other_id))
+        conn.execute('DELETE FROM pinned_chats WHERE user_id = %s AND other_id = %s', (user_id, other_id))
         conn.commit()
 
     return jsonify({'success': True})
 
-# Call history & already chatted contacts ready for calling
+# Call history & already chatted/called contacts grouped cleanly
 @app.route('/api/calls')
 def api_get_calls():
     user_id = session.get('user_id')
@@ -1650,13 +2236,63 @@ def api_get_calls():
     with get_db() as conn:
         calls = conn.execute('''
             SELECT * FROM calls
-            WHERE caller_id = ? OR receiver_id = ?
+            WHERE (caller_id = %s AND COALESCE(deleted_by_caller, 0) = 0)
+               OR (receiver_id = %s AND COALESCE(deleted_by_receiver, 0) = 0)
             ORDER BY created_at DESC
-            LIMIT 60
+            LIMIT 200
         ''', (user_id, user_id)).fetchall()
         contacts = get_communicated_users(conn, user_id)
 
+        known_ids = {c['id'] for c in contacts}
+        for c in calls:
+            other_id = c['receiver_id'] if c['caller_id'] == user_id else c['caller_id']
+            if other_id not in known_ids:
+                u_row = conn.execute('''
+                    SELECT id, email, username, name, avatar, about, is_private, status, is_online
+                    FROM users WHERE id = %s
+                ''', (other_id,)).fetchone()
+                if u_row:
+                    u_dict = dict(u_row)
+                    b_me, b_other = get_block_flags(conn, user_id, other_id)
+                    u_dict['is_blocked_by_me'] = b_me
+                    u_dict['has_blocked_me'] = b_other
+                    u_dict['connection_status'] = get_connection_status(conn, user_id, other_id)
+                    contacts.append(u_dict)
+                    known_ids.add(other_id)
+
     return jsonify({'calls': [dict(c) for c in calls], 'contacts': contacts})
+
+@app.route('/api/calls/<call_id>', methods=['DELETE'])
+def api_delete_single_call(call_id):
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    with get_db() as conn:
+        conn.execute('UPDATE calls SET deleted_by_caller = 1 WHERE id = %s AND caller_id = %s', (call_id, user_id))
+        conn.execute('UPDATE calls SET deleted_by_receiver = 1 WHERE id = %s AND receiver_id = %s', (call_id, user_id))
+        conn.commit()
+
+    return jsonify({'success': True})
+
+@app.route('/api/calls/user/<other_id>', methods=['DELETE'])
+def api_delete_user_calls(other_id):
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    with get_db() as conn:
+        conn.execute(
+            'UPDATE calls SET deleted_by_caller = 1 WHERE caller_id = %s AND receiver_id = %s',
+            (user_id, other_id)
+        )
+        conn.execute(
+            'UPDATE calls SET deleted_by_receiver = 1 WHERE receiver_id = %s AND caller_id = %s',
+            (user_id, other_id)
+        )
+        conn.commit()
+
+    return jsonify({'success': True})
 
 @app.route('/api/calls/clear', methods=['POST'])
 def api_clear_calls():
@@ -1665,7 +2301,8 @@ def api_clear_calls():
         return jsonify({'error': 'Unauthorized'}), 401
 
     with get_db() as conn:
-        conn.execute('DELETE FROM calls WHERE caller_id = ? OR receiver_id = ?', (user_id, user_id))
+        conn.execute('UPDATE calls SET deleted_by_caller = 1 WHERE caller_id = %s', (user_id,))
+        conn.execute('UPDATE calls SET deleted_by_receiver = 1 WHERE receiver_id = %s', (user_id,))
         conn.commit()
 
     return jsonify({'success': True})
@@ -1688,9 +2325,9 @@ def handle_join(data):
         online_users[user_id].add(request.sid)
 
         with get_db() as conn:
-            conn.execute('UPDATE users SET is_online = 1 WHERE id = ?', (user_id,))
+            conn.execute('UPDATE users SET is_online = 1 WHERE id = %s', (user_id,))
             conn.commit()
-            g_rows = conn.execute('SELECT group_id FROM group_members WHERE user_id = ?', (user_id,)).fetchall()
+            g_rows = conn.execute('SELECT group_id FROM group_members WHERE user_id = %s', (user_id,)).fetchall()
             for gr in g_rows:
                 join_room(f"group_{gr['group_id']}")
 
@@ -1704,7 +2341,7 @@ def handle_disconnect():
             if not sids:
                 del online_users[uid]
                 with get_db() as conn:
-                    conn.execute('UPDATE users SET is_online = 0 WHERE id = ?', (uid,))
+                    conn.execute('UPDATE users SET is_online = 0 WHERE id = %s', (uid,))
                     conn.commit()
                 emit('user_presence_change', {'user_id': uid, 'is_online': False}, broadcast=True)
             break
@@ -1718,7 +2355,8 @@ def handle_send_message(data):
     text = data.get('text', '')
     msg_type = data.get('type', 'text')
     media_url = data.get('media_url')
-    duration = data.get('duration')
+    file_size = parse_int_or_zero(data.get('file_size'))
+    duration = parse_optional_int(data.get('duration'))
     is_forwarded = 1 if data.get('is_forwarded') else 0
     reply_to_id = data.get('reply_to_id')
     reply_to_text = data.get('reply_to_text')
@@ -1730,11 +2368,11 @@ def handle_send_message(data):
 
     with get_db() as conn:
         if group_id:
-            group = conn.execute('SELECT * FROM groups WHERE id = ?', (group_id,)).fetchone()
+            group = conn.execute('SELECT * FROM groups WHERE id = %s', (group_id,)).fetchone()
             if not group:
                 emit('message_error', {'error': 'Group not found'}, room=request.sid)
                 return
-            member = conn.execute('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?', (group_id, sender_id)).fetchone()
+            member = conn.execute('SELECT 1 FROM group_members WHERE group_id = %s AND user_id = %s', (group_id, sender_id)).fetchone()
             if not member:
                 emit('message_error', {'error': 'You are not a member of this group'}, room=request.sid)
                 return
@@ -1746,21 +2384,21 @@ def handle_send_message(data):
             now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
             conn.execute('''
                 INSERT INTO messages (
-                    id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, duration,
+                    id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, file_size, duration,
                     reactions, is_read, is_edited, is_unsent, is_forwarded,
                     deleted_by_sender, deleted_by_receiver,
                     reply_to_id, reply_to_text, reply_to_sender, reply_to_type, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, 0, 0, ?, 0, 0, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '{}', 0, 0, 0, %s, 0, 0, %s, %s, %s, %s, %s)
             ''', (
-                msg_id, f"group_{group_id}", sender_id, group_id, group_id, text, msg_type, media_url, duration,
+                msg_id, f"group_{group_id}", sender_id, group_id, group_id, text, msg_type, media_url, file_size, duration,
                 is_forwarded, reply_to_id, reply_to_text, reply_to_sender, reply_to_type, now
             ))
             conn.commit()
             msg = conn.execute('''
                 SELECT m.*, u.name as sender_name, u.avatar as sender_avatar
                 FROM messages m LEFT JOIN users u ON m.sender_id = u.id
-                WHERE m.id = ?
+                WHERE m.id = %s
             ''', (msg_id,)).fetchone()
             msg_dict = dict(msg)
             emit('new_message', msg_dict, room=f"group_{group_id}")
@@ -1777,19 +2415,19 @@ def handle_send_message(data):
 
         conn.execute('''
             INSERT INTO messages (
-                id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, duration,
+                id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, file_size, duration,
                 reactions, is_read, is_edited, is_unsent, is_forwarded,
                 deleted_by_sender, deleted_by_receiver,
                 reply_to_id, reply_to_text, reply_to_sender, reply_to_type, created_at
             )
-            VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, '{}', 0, 0, 0, ?, 0, 0, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, NULL, %s, %s, %s, %s, %s, '{}', 0, 0, 0, %s, 0, 0, %s, %s, %s, %s, %s)
         ''', (
-            msg_id, chat_id, sender_id, receiver_id, text, msg_type, media_url, duration,
+            msg_id, chat_id, sender_id, receiver_id, text, msg_type, media_url, file_size, duration,
             is_forwarded, reply_to_id, reply_to_text, reply_to_sender, reply_to_type, now
         ))
         conn.commit()
 
-        msg = conn.execute('SELECT * FROM messages WHERE id = ?', (msg_id,)).fetchone()
+        msg = conn.execute('SELECT * FROM messages WHERE id = %s', (msg_id,)).fetchone()
         msg_dict = dict(msg)
 
     emit('new_message', msg_dict, room=f"user_{sender_id}")
@@ -1805,11 +2443,11 @@ def handle_unsend_message(data):
         return
 
     with get_db() as conn:
-        msg = conn.execute('SELECT sender_id, receiver_id, group_id FROM messages WHERE id = ?', (msg_id,)).fetchone()
+        msg = conn.execute('SELECT sender_id, receiver_id, group_id FROM messages WHERE id = %s', (msg_id,)).fetchone()
         if not msg or msg['sender_id'] != user_id:
             return
 
-        conn.execute('UPDATE messages SET is_unsent = 1 WHERE id = ?', (msg_id,))
+        conn.execute('UPDATE messages SET is_unsent = 1 WHERE id = %s', (msg_id,))
         conn.commit()
         sender_id = msg['sender_id']
         receiver_id = msg['receiver_id']
@@ -1832,14 +2470,14 @@ def handle_delete_for_everyone(data):
         return
 
     with get_db() as conn:
-        msg = conn.execute('SELECT sender_id, receiver_id, group_id FROM messages WHERE id = ?', (msg_id,)).fetchone()
+        msg = conn.execute('SELECT sender_id, receiver_id, group_id FROM messages WHERE id = %s', (msg_id,)).fetchone()
         if not msg or msg['sender_id'] != user_id:
             return
 
         conn.execute('''
             UPDATE messages
             SET is_unsent = 2, text = 'This message was deleted', msg_type = 'deleted', media_url = NULL
-            WHERE id = ?
+            WHERE id = %s
         ''', (msg_id,))
         conn.commit()
         sender_id = msg['sender_id']
@@ -1863,15 +2501,19 @@ def handle_delete_for_me(data):
         return
 
     with get_db() as conn:
-        msg = conn.execute('SELECT sender_id, receiver_id, group_id FROM messages WHERE id = ?', (msg_id,)).fetchone()
+        msg = conn.execute('SELECT sender_id, receiver_id, group_id FROM messages WHERE id = %s', (msg_id,)).fetchone()
         if not msg:
             return
         if msg['group_id']:
-            conn.execute('INSERT OR IGNORE INTO group_deleted_messages (message_id, user_id) VALUES (?, ?)', (msg_id, user_id))
+            conn.execute('''
+                INSERT INTO group_deleted_messages (message_id, user_id)
+                VALUES (%s, %s)
+                ON CONFLICT (message_id, user_id) DO NOTHING
+            ''', (msg_id, user_id))
         elif msg['sender_id'] == user_id:
-            conn.execute('UPDATE messages SET deleted_by_sender = 1 WHERE id = ?', (msg_id,))
+            conn.execute('UPDATE messages SET deleted_by_sender = 1 WHERE id = %s', (msg_id,))
         elif msg['receiver_id'] == user_id:
-            conn.execute('UPDATE messages SET deleted_by_receiver = 1 WHERE id = ?', (msg_id,))
+            conn.execute('UPDATE messages SET deleted_by_receiver = 1 WHERE id = %s', (msg_id,))
         else:
             return
         conn.commit()
@@ -1891,14 +2533,14 @@ def handle_edit_message(data):
     now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
     with get_db() as conn:
-        msg = conn.execute('SELECT sender_id, receiver_id, group_id, is_unsent FROM messages WHERE id = ?', (msg_id,)).fetchone()
+        msg = conn.execute('SELECT sender_id, receiver_id, group_id, is_unsent FROM messages WHERE id = %s', (msg_id,)).fetchone()
         if not msg or msg['sender_id'] != user_id or msg['is_unsent'] != 0:
             return
 
         conn.execute('''
             UPDATE messages
-            SET text = ?, is_edited = 1, updated_at = ?
-            WHERE id = ?
+            SET text = %s, is_edited = 1, updated_at = %s
+            WHERE id = %s
         ''', (new_text, now, msg_id))
         conn.commit()
 
@@ -1921,7 +2563,8 @@ def handle_forward_message(data):
     text = data.get('text', '')
     msg_type = data.get('type', 'text')
     media_url = data.get('media_url')
-    duration = data.get('duration')
+    file_size = parse_int_or_zero(data.get('file_size'))
+    duration = parse_optional_int(data.get('duration'))
 
     if not sender_id or not target_ids:
         return
@@ -1932,8 +2575,8 @@ def handle_forward_message(data):
         for target_id in target_ids:
             if target_id.startswith('group:'):
                 gid = target_id.split(':', 1)[1]
-                group = conn.execute('SELECT * FROM groups WHERE id = ?', (gid,)).fetchone()
-                member = conn.execute('SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?', (gid, sender_id)).fetchone()
+                group = conn.execute('SELECT * FROM groups WHERE id = %s', (gid,)).fetchone()
+                member = conn.execute('SELECT 1 FROM group_members WHERE group_id = %s AND user_id = %s', (gid, sender_id)).fetchone()
                 if not group or not member:
                     continue
                 if group['admin_only_messages'] and group['admin_id'] != sender_id:
@@ -1942,17 +2585,17 @@ def handle_forward_message(data):
                 msg_id = str(uuid.uuid4())
                 conn.execute('''
                     INSERT INTO messages (
-                        id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, duration,
+                        id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, file_size, duration,
                         reactions, is_read, is_edited, is_unsent, is_forwarded,
                         deleted_by_sender, deleted_by_receiver, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, 0, 0, 1, 0, 0, ?)
-                ''', (msg_id, f"group_{gid}", sender_id, gid, gid, text, msg_type, media_url, duration, now))
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '{}', 0, 0, 0, 1, 0, 0, %s)
+                ''', (msg_id, f"group_{gid}", sender_id, gid, gid, text, msg_type, media_url, file_size, duration, now))
                 conn.commit()
                 msg = conn.execute('''
                     SELECT m.*, u.name as sender_name, u.avatar as sender_avatar
                     FROM messages m LEFT JOIN users u ON m.sender_id = u.id
-                    WHERE m.id = ?
+                    WHERE m.id = %s
                 ''', (msg_id,)).fetchone()
                 emit('new_message', dict(msg), room=f"group_{gid}")
                 continue
@@ -1966,15 +2609,15 @@ def handle_forward_message(data):
             chat_id = get_chat_id(sender_id, target_id)
             conn.execute('''
                 INSERT INTO messages (
-                    id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, duration,
+                    id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, file_size, duration,
                     reactions, is_read, is_edited, is_unsent, is_forwarded,
                     deleted_by_sender, deleted_by_receiver, created_at
                 )
-                VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, '{}', 0, 0, 0, 1, 0, 0, ?)
-            ''', (msg_id, chat_id, sender_id, target_id, text, msg_type, media_url, duration, now))
+                VALUES (%s, %s, %s, %s, NULL, %s, %s, %s, %s, %s, '{}', 0, 0, 0, 1, 0, 0, %s)
+            ''', (msg_id, chat_id, sender_id, target_id, text, msg_type, media_url, file_size, duration, now))
             conn.commit()
 
-            msg = conn.execute('SELECT * FROM messages WHERE id = ?', (msg_id,)).fetchone()
+            msg = conn.execute('SELECT * FROM messages WHERE id = %s', (msg_id,)).fetchone()
             msg_dict = dict(msg)
 
             emit('new_message', msg_dict, room=f"user_{sender_id}")
@@ -1988,8 +2631,11 @@ def handle_typing(data):
     is_typing = data.get('is_typing', False)
     if group_id:
         emit('user_typing', {'sender_id': sender_id, 'group_id': group_id, 'is_typing': is_typing}, room=f"group_{group_id}", include_self=False)
-    elif receiver_id:
-        emit('user_typing', {'sender_id': sender_id, 'is_typing': is_typing}, room=f"user_{receiver_id}")
+    elif receiver_id and sender_id:
+        with get_db() as conn:
+            allowed, _ = can_communicate(conn, sender_id, receiver_id)
+        if allowed:
+            emit('user_typing', {'sender_id': sender_id, 'is_typing': is_typing}, room=f"user_{receiver_id}")
 
 @socketio.on('message_reaction')
 def handle_reaction(data):
@@ -2001,7 +2647,7 @@ def handle_reaction(data):
         return
 
     with get_db() as conn:
-        msg = conn.execute('SELECT * FROM messages WHERE id = ?', (msg_id,)).fetchone()
+        msg = conn.execute('SELECT * FROM messages WHERE id = %s', (msg_id,)).fetchone()
         if not msg:
             return
         reactions = json.loads(msg['reactions'] or '{}')
@@ -2010,7 +2656,7 @@ def handle_reaction(data):
         else:
             reactions[user_id] = emoji
 
-        conn.execute('UPDATE messages SET reactions = ? WHERE id = ?', (json.dumps(reactions), msg_id))
+        conn.execute('UPDATE messages SET reactions = %s WHERE id = %s', (json.dumps(reactions), msg_id))
         conn.commit()
 
         receiver_id = msg['receiver_id']
@@ -2033,8 +2679,8 @@ def handle_mark_read(data):
         return
 
     with get_db() as conn:
-        me = conn.execute('SELECT read_receipts FROM users WHERE id = ?', (user_id,)).fetchone()
-        other = conn.execute('SELECT read_receipts FROM users WHERE id = ?', (other_id,)).fetchone()
+        me = conn.execute('SELECT read_receipts FROM users WHERE id = %s', (user_id,)).fetchone()
+        other = conn.execute('SELECT read_receipts FROM users WHERE id = %s', (other_id,)).fetchone()
         show_read_ticks = (
             (bool(me['read_receipts']) if me and me['read_receipts'] is not None else True)
             and (bool(other['read_receipts']) if other and other['read_receipts'] is not None else True)
@@ -2042,7 +2688,7 @@ def handle_mark_read(data):
         conn.execute('''
             UPDATE messages
             SET is_read = 1
-            WHERE sender_id = ? AND receiver_id = ? AND is_read = 0 AND is_unsent = 0
+            WHERE sender_id = %s AND receiver_id = %s AND is_read = 0 AND is_unsent = 0
         ''', (other_id, user_id))
         conn.commit()
 
@@ -2064,7 +2710,7 @@ def handle_call_user(data):
         if not allowed:
             emit('call_error', {'error': err_msg, 'receiver_id': receiver_id}, room=request.sid)
             return
-        caller = conn.execute('SELECT name, avatar, username FROM users WHERE id = ?', (caller_id,)).fetchone()
+        caller = conn.execute('SELECT name, avatar, username FROM users WHERE id = %s', (caller_id,)).fetchone()
 
     emit('incoming_call', {
         'caller_id': caller_id,
@@ -2092,17 +2738,17 @@ def handle_end_call(data):
     caller_id = data.get('caller_id')
     receiver_id = data.get('receiver_id')
     call_type = data.get('call_type', 'audio')
-    duration = data.get('duration', 0)
+    duration = parse_int_or_zero(data.get('duration'))
     status = data.get('status', 'completed')
 
     call_id = str(uuid.uuid4())
     with get_db() as conn:
-        caller = conn.execute('SELECT name, avatar FROM users WHERE id = ?', (caller_id,)).fetchone()
-        receiver = conn.execute('SELECT name, avatar FROM users WHERE id = ?', (receiver_id,)).fetchone()
+        caller = conn.execute('SELECT name, avatar FROM users WHERE id = %s', (caller_id,)).fetchone()
+        receiver = conn.execute('SELECT name, avatar FROM users WHERE id = %s', (receiver_id,)).fetchone()
         if caller and receiver:
             conn.execute('''
                 INSERT INTO calls (id, caller_id, caller_name, caller_avatar, receiver_id, receiver_name, receiver_avatar, call_type, status, duration)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ''', (
                 call_id,
                 caller_id, caller['name'], caller['avatar'],
@@ -2122,12 +2768,12 @@ def handle_reject_call(data):
 
     call_id = str(uuid.uuid4())
     with get_db() as conn:
-        caller = conn.execute('SELECT name, avatar FROM users WHERE id = ?', (caller_id,)).fetchone()
-        receiver = conn.execute('SELECT name, avatar FROM users WHERE id = ?', (receiver_id,)).fetchone()
+        caller = conn.execute('SELECT name, avatar FROM users WHERE id = %s', (caller_id,)).fetchone()
+        receiver = conn.execute('SELECT name, avatar FROM users WHERE id = %s', (receiver_id,)).fetchone()
         if caller and receiver:
             conn.execute('''
                 INSERT INTO calls (id, caller_id, caller_name, caller_avatar, receiver_id, receiver_name, receiver_avatar, call_type, status, duration)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'declined', 0)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'declined', 0)
             ''', (
                 call_id,
                 caller_id, caller['name'], caller['avatar'],

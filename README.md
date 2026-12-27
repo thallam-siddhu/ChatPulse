@@ -23,11 +23,8 @@ Real-time web chatting, group messaging, voice/video calling (WebRTC), and Email
 1. Push this folder to a GitHub repository (`.env` is already in `.gitignore` and will stay private).
 2. Go to [render.com](https://render.com) -> **New +** -> **Blueprint** (or **Web Service**) and select your GitHub repo (`render.yaml` configures everything automatically).
 3. In Render **Environment Variables**, add:
-   - `SMTP_SERVER` = `smtp.gmail.com`
-   - `SMTP_PORT` = `587`
-   - `SMTP_USE_SSL` = `false`
-   - `SMTP_EMAIL` = your Gmail address
-   - `SMTP_PASSWORD` = your 16-character Google App Password
+   - `BREVO_API_KEY` = your Brevo API key (or `SMTP_SERVER`, `SMTP_PORT`, `SMTP_EMAIL`, `SMTP_PASSWORD`)
+   - `DATABASE_URL` = your free PostgreSQL connection string (e.g., from [neon.tech](https://neon.tech) or Render PostgreSQL) so registered accounts, chats, call history, and uploaded photos/media are saved permanently online across Render restarts!
    - *(Optional, if using a Render Disk)* `DATA_DIR` = `/var/data`
 4. Deploy and open your live `https://<your-app>.onrender.com` URL.
 
