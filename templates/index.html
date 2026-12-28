@@ -2,18 +2,47 @@
 <html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#0d9488">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>ChatPulse • Realtime Chats, Calls & Video</title>
+    <link rel="manifest" href="/manifest.json">
+    <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
     <div id="toast-container" class="toast-container"></div>
 
+    <!-- Initial App Boot Splash Loader -->
+    <div id="app-boot-loader" class="boot-loader-overlay">
+        <div class="boot-loader-card">
+            <div class="boot-logo-pulse">
+                <i class="fa-solid fa-comments"></i>
+            </div>
+            <div class="boot-brand-name">ChatPulse</div>
+            <div class="boot-spinner-bar"><span></span></div>
+            <div class="boot-status-text">Connecting...</div>
+        </div>
+    </div>
+
+    <!-- Global Action Loading Overlay (Logout, Delete Account, Saving) -->
+    <div id="global-action-loader" class="action-loader-overlay hidden">
+        <div class="action-loader-box">
+            <div class="pulse-ring-spinner"></div>
+            <div id="global-action-loader-text" class="action-loader-text">Please wait...</div>
+        </div>
+    </div>
+
+    <!-- Dedicated Remote Audio Element (always mounted so audio plays even in audio-only calls on mobile/WebView) -->
+    <audio id="remote-audio" autoplay playsinline></audio>
+
     <!-- ========================================== -->
     <!-- AUTH VIEWS -->
     <!-- ========================================== -->
-    <div id="auth-container" class="auth-wrapper">
+    <div id="auth-container" class="auth-wrapper hidden">
         <!-- View 1: Email Input -->
         <div id="view-email" class="auth-card">
             <div class="auth-brand">
@@ -416,10 +445,30 @@
                         <div class="settings-item">
                             <div class="settings-item-label">
                                 <i class="fa-solid fa-bell"></i>
+                                <div>
+                                    <div>Device &amp; App Notifications</div>
+                                    <small class="text-muted" style="font-size: 11px;">Alerts for messages, calls &amp; requests (Web &amp; Android)</small>
+                                </div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="setting-push-notifications" onchange="toggleDeviceNotifications(this.checked)">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                        <div class="settings-item clickable" onclick="sendTestDeviceNotification()">
+                            <div class="settings-item-label">
+                                <i class="fa-regular fa-paper-plane"></i>
+                                <span>Test Notification</span>
+                            </div>
+                            <span id="notif-permission-status" class="text-muted" style="font-size:12px;">Tap to test</span>
+                        </div>
+                        <div class="settings-item">
+                            <div class="settings-item-label">
+                                <i class="fa-solid fa-volume-high"></i>
                                 <span>Sound Alerts</span>
                             </div>
                             <label class="toggle-switch">
-                                <input type="checkbox" id="setting-sound" checked>
+                                <input type="checkbox" id="setting-sound" checked onchange="saveSoundPreference(this.checked)">
                                 <span class="slider"></span>
                             </label>
                         </div>
@@ -475,11 +524,42 @@
                         <button class="btn-icon" id="btn-header-video-call" title="Video Call" onclick="startCall('video')">
                             <i class="fa-solid fa-video"></i>
                         </button>
-                        <button class="btn-icon" title="Clear Chat" onclick="handleClearCurrentChat()">
-                            <i class="fa-solid fa-ellipsis-vertical"></i>
-                        </button>
+                        <div class="header-menu-anchor">
+                            <button class="btn-icon" title="Chat Options" onclick="toggleChatHeaderMenu(event)">
+                                <i class="fa-solid fa-ellipsis-vertical"></i>
+                            </button>
+                            <div id="chat-header-menu" class="dropdown-menu hidden">
+                                <button type="button" class="context-menu-item" onclick="closeChatHeaderMenu(); enterMessageSelectMode();">
+                                    <i class="fa-regular fa-square-check"></i> <span>Select Messages</span>
+                                </button>
+                                <button type="button" class="context-menu-item danger" onclick="closeChatHeaderMenu(); handleClearCurrentChat();">
+                                    <i class="fa-solid fa-trash-can"></i> <span>Clear Chat</span>
+                                </button>
+                            </div>
+                        </div>
                     </div>
                 </header>
+
+                <!-- Multi-Select Action Bar -->
+                <div id="selection-action-bar" class="selection-action-bar hidden">
+                    <div class="selection-bar-left">
+                        <button type="button" class="btn-icon btn-sm" onclick="exitMessageSelectMode()" title="Cancel selection">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
+                        <span id="selection-count-label" class="selection-count-label">0 selected</span>
+                    </div>
+                    <div class="selection-bar-actions">
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="copySelectedMessages()" title="Copy selected text">
+                            <i class="fa-regular fa-copy"></i> Copy
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-select-forward" onclick="forwardSelectedMessages()" title="Forward selected">
+                            <i class="fa-solid fa-share"></i> Forward
+                        </button>
+                        <button type="button" class="btn btn-danger-fill btn-sm" onclick="deleteSelectedMessagesPrompt()" title="Delete selected">
+                            <i class="fa-solid fa-trash-can"></i> Delete
+                        </button>
+                    </div>
+                </div>
 
                 <!-- Private Account Notice (if pending request) -->
                 <div id="private-account-banner" class="private-banner hidden">
@@ -651,6 +731,9 @@
             </div>
 
             <div class="video-controls-bar">
+                <button class="ctrl-btn" id="btn-video-flip" onclick="flipCameraFacing()" title="Flip Camera">
+                    <i class="fa-solid fa-camera-rotate"></i>
+                </button>
                 <button class="ctrl-btn" id="btn-video-cam" onclick="toggleCamera()" title="Toggle Camera">
                     <i class="fa-solid fa-video"></i>
                 </button>
@@ -899,6 +982,39 @@
             </div>
             <div class="modal-body" id="call-history-modal-body"></div>
         </div>
+    </div>
+
+    <!-- Multi-Select Delete Choice Modal -->
+    <div id="modal-select-delete" class="modal-backdrop hidden" onclick="closeModalOnBackdrop(event, 'modal-select-delete')">
+        <div class="modal-box" style="max-width: 360px;">
+            <div class="modal-header">
+                <h3>Delete Selected Messages</h3>
+                <button class="btn-icon" onclick="closeSelectDeleteModal()"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="modal-body" style="display:flex; flex-direction:column; gap:10px;">
+                <p id="select-delete-desc" class="text-muted" style="font-size:13.5px;"></p>
+                <button type="button" id="btn-bulk-delete-everyone" class="btn btn-outline-danger btn-block hidden" onclick="executeBulkDelete('everyone')">
+                    <i class="fa-solid fa-trash-can"></i> Delete for Everyone
+                </button>
+                <button type="button" class="btn btn-secondary btn-block" onclick="executeBulkDelete('me')">
+                    <i class="fa-regular fa-trash-can"></i> Delete for Me
+                </button>
+                <button type="button" class="btn btn-secondary btn-block" onclick="closeSelectDeleteModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- In-App Fullscreen Image Viewer Modal -->
+    <div id="modal-image-viewer" class="image-viewer-overlay hidden" onclick="closeImageViewer(event)">
+        <div class="image-viewer-topbar">
+            <a id="image-viewer-download" href="#" download class="btn btn-secondary btn-sm" onclick="event.stopPropagation()">
+                <i class="fa-solid fa-download"></i> Save
+            </a>
+            <button type="button" class="ctrl-btn" onclick="closeImageViewer()" title="Close">
+                <i class="fa-solid fa-xmark"></i>
+            </button>
+        </div>
+        <img id="image-viewer-img" src="" alt="Full Image" onclick="event.stopPropagation()">
     </div>
 
     <!-- Floating Context Menu (Messages & Chats Long-Press / Right-Click) -->

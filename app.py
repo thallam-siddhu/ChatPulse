@@ -180,7 +180,10 @@ def _normalize_pg_row(row):
     for k, v in row.items():
         if isinstance(v, datetime):
             utc_dt = v.astimezone(timezone.utc) if v.tzinfo else v
-            out[k] = utc_dt.strftime('%Y-%m-%d %H:%M:%S')
+            if utc_dt.microsecond:
+                out[k] = utc_dt.strftime('%Y-%m-%d %H:%M:%S.%f')
+            else:
+                out[k] = utc_dt.strftime('%Y-%m-%d %H:%M:%S')
         elif isinstance(v, memoryview):
             out[k] = bytes(v)
         else:
@@ -889,17 +892,18 @@ def get_block_flags(conn, user_id, other_id):
     if not user_id or not other_id:
         return False, False
 
-    b1 = conn.execute(
-        'SELECT 1 FROM blocked_users WHERE blocker_id = %s AND blocked_id = %s',
-        (user_id, other_id)
-    ).fetchone()
+    rows = conn.execute(
+        '''
+        SELECT blocker_id, blocked_id FROM blocked_users
+        WHERE (blocker_id = %s AND blocked_id = %s)
+           OR (blocker_id = %s AND blocked_id = %s)
+        ''',
+        (user_id, other_id, other_id, user_id)
+    ).fetchall()
 
-    b2 = conn.execute(
-        'SELECT 1 FROM blocked_users WHERE blocker_id = %s AND blocked_id = %s',
-        (other_id, user_id)
-    ).fetchone()
-
-    return bool(b1), bool(b2)
+    b1 = any(r['blocker_id'] == user_id and r['blocked_id'] == other_id for r in rows)
+    b2 = any(r['blocker_id'] == other_id and r['blocked_id'] == user_id for r in rows)
+    return b1, b2
 
 
 def get_connection_status(conn, user_id, other_id):
@@ -922,79 +926,90 @@ def can_communicate(conn, sender_id, receiver_id):
     if not sender_id or not receiver_id or sender_id == receiver_id:
         return False, 'Invalid recipient.'
 
-    blocked_by_sender, blocked_by_receiver = get_block_flags(
-        conn, sender_id, receiver_id
-    )
+    row = conn.execute('''
+        SELECT
+            u.is_private,
+            EXISTS(
+                SELECT 1 FROM blocked_users b
+                WHERE b.blocker_id = %s AND b.blocked_id = %s
+            ) AS blocked_by_sender,
+            EXISTS(
+                SELECT 1 FROM blocked_users b
+                WHERE b.blocker_id = %s AND b.blocked_id = %s
+            ) AS blocked_by_receiver,
+            (
+                SELECT cr.status FROM connect_requests cr
+                WHERE (cr.sender_id = %s AND cr.receiver_id = %s)
+                   OR (cr.sender_id = %s AND cr.receiver_id = %s)
+                LIMIT 1
+            ) AS conn_status
+        FROM users u
+        WHERE u.id = %s
+    ''', (
+        sender_id, receiver_id,
+        receiver_id, sender_id,
+        sender_id, receiver_id,
+        receiver_id, sender_id,
+        receiver_id
+    )).fetchone()
 
-    if blocked_by_sender:
-        return False, 'You have blocked this user. Unblock them in Settings to continue.'
-
-    if blocked_by_receiver:
-        return False, 'You cannot message or call this user.'
-
-    receiver = conn.execute(
-        'SELECT is_private FROM users WHERE id = %s',
-        (receiver_id,)
-    ).fetchone()
-
-    if not receiver:
+    if not row:
         return False, 'Recipient not found.'
 
-    if receiver['is_private']:
-        status = get_connection_status(conn, sender_id, receiver_id)
+    if row['blocked_by_sender']:
+        return False, 'You have blocked this user. Unblock them in Settings to continue.'
 
-        if status != 'accepted':
-            return False, 'This account is private. Send a message request and wait for acceptance before messaging or calling.'
+    if row['blocked_by_receiver']:
+        return False, 'You cannot message or call this user.'
+
+    if row['is_private'] and row['conn_status'] != 'accepted':
+        return False, 'This account is private. Send a message request and wait for acceptance before messaging or calling.'
 
     return True, None
 
 
 def get_communicated_users(conn, user_id):
     rows = conn.execute('''
-        SELECT DISTINCT u.id, u.email, u.username, u.name, u.avatar,
-        u.about, u.is_private, u.status, u.is_online
+        SELECT DISTINCT
+            u.id, u.email, u.username, u.name, u.avatar,
+            u.about, u.is_private, u.status, u.is_online,
+            COALESCE((
+                SELECT cr.status FROM connect_requests cr
+                WHERE (cr.sender_id = %s AND cr.receiver_id = u.id)
+                   OR (cr.sender_id = u.id AND cr.receiver_id = %s)
+                LIMIT 1
+            ), 'none') AS connection_status
         FROM users u
-        WHERE u.id != %s AND (
-            u.id IN (
-                SELECT receiver_id FROM messages
-                WHERE sender_id = %s AND group_id IS NULL
-                AND is_unsent = 0 AND deleted_by_sender = 0
-            )
-            OR u.id IN (
-                SELECT sender_id FROM messages
-                WHERE receiver_id = %s AND group_id IS NULL
-                AND is_unsent = 0 AND deleted_by_receiver = 0
-            )
-            OR u.id IN (
-                SELECT receiver_id FROM connect_requests
-                WHERE sender_id = %s AND status = 'accepted'
-            )
-            OR u.id IN (
-                SELECT sender_id FROM connect_requests
-                WHERE receiver_id = %s AND status = 'accepted'
-            )
-        )
+        WHERE u.id != %s
+          AND NOT EXISTS (
+              SELECT 1 FROM blocked_users b
+              WHERE (b.blocker_id = %s AND b.blocked_id = u.id)
+                 OR (b.blocker_id = u.id AND b.blocked_id = %s)
+          )
+          AND (
+              EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.sender_id = %s AND m.receiver_id = u.id AND m.group_id IS NULL
+                    AND m.is_unsent = 0 AND m.deleted_by_sender = 0
+              )
+              OR EXISTS (
+                  SELECT 1 FROM messages m
+                  WHERE m.receiver_id = %s AND m.sender_id = u.id AND m.group_id IS NULL
+                    AND m.is_unsent = 0 AND m.deleted_by_receiver = 0
+              )
+              OR EXISTS (
+                  SELECT 1 FROM connect_requests cr
+                  WHERE cr.sender_id = %s AND cr.receiver_id = u.id AND cr.status = 'accepted'
+              )
+              OR EXISTS (
+                  SELECT 1 FROM connect_requests cr
+                  WHERE cr.receiver_id = %s AND cr.sender_id = u.id AND cr.status = 'accepted'
+              )
+          )
         ORDER BY LOWER(u.name) ASC
-    ''', (user_id, user_id, user_id, user_id, user_id)).fetchall()
+    ''', (user_id, user_id, user_id, user_id, user_id, user_id, user_id, user_id, user_id)).fetchall()
 
-    result = []
-
-    for u in rows:
-        blocked_by_me, blocked_me = get_block_flags(
-            conn, user_id, u['id']
-        )
-
-        if blocked_by_me or blocked_me:
-            continue
-
-        u_dict = dict(u)
-        u_dict['connection_status'] = get_connection_status(
-            conn, user_id, u['id']
-        )
-
-        result.append(u_dict)
-
-    return result
+    return [dict(u) for u in rows]
 
 
 def create_notification(
@@ -1030,6 +1045,84 @@ def create_notification(
 def index():
     return render_template('index.html')
 
+@app.route('/manifest.json')
+def pwa_manifest():
+    manifest = {
+        'name': 'ChatPulse',
+        'short_name': 'ChatPulse',
+        'description': 'Real-time Chats, Audio & Video Calls',
+        'start_url': '/',
+        'scope': '/',
+        'display': 'standalone',
+        'background_color': '#0f172a',
+        'theme_color': '#0d9488',
+        'icons': [
+            {
+                'src': '/static/icon.svg',
+                'sizes': 'any',
+                'type': 'image/svg+xml',
+                'purpose': 'any maskable'
+            }
+        ]
+    }
+    resp = jsonify(manifest)
+    resp.headers['Content-Type'] = 'application/manifest+json'
+    return resp
+
+@app.route('/sw.js')
+def pwa_service_worker():
+    sw_code = """
+self.addEventListener('install', (event) => {
+    self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+    event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('notificationclick', (event) => {
+    event.notification.close();
+    const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+    event.waitUntil(
+        clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+            for (const client of clientList) {
+                if ('focus' in client) {
+                    client.focus();
+                    if (event.notification.data) {
+                        client.postMessage({ type: 'notification_click', data: event.notification.data });
+                    }
+                    return;
+                }
+            }
+            if (clients.openWindow) {
+                return clients.openWindow(targetUrl);
+            }
+        })
+    );
+});
+""".strip()
+    resp = app.response_class(sw_code, mimetype='application/javascript')
+    resp.headers['Service-Worker-Allowed'] = '/'
+    resp.headers['Cache-Control'] = 'no-cache'
+    return resp
+
+@app.route('/static/icon.svg')
+def pwa_icon():
+    svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+  <defs>
+    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d9488"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+  </defs>
+  <rect width="192" height="192" rx="44" fill="url(#g)"/>
+  <path d="M52 60h88c11 0 20 9 20 20v44c0 11-9 20-20 20H92l-28 22v-22H52c-11 0-20-9-20-20V80c0-11 9-20 20-20z" fill="#ffffff" opacity="0.96"/>
+  <path d="M104 72L82 104h18l-8 26 26-34H98l6-24z" fill="#0d9488"/>
+</svg>"""
+    resp = app.response_class(svg, mimetype='image/svg+xml')
+    resp.headers['Cache-Control'] = 'public, max-age=86400'
+    return resp
+
 @app.route('/healthz')
 def healthz():
     return jsonify({
@@ -1039,23 +1132,29 @@ def healthz():
 
 @app.route('/static/uploads/<path:filename>')
 def serve_uploaded_file(filename):
-    file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    safe_name = os.path.basename(filename)
+    file_path = os.path.join(app.config['UPLOAD_FOLDER'], safe_name)
     if os.path.isfile(file_path):
-        return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+        resp = send_from_directory(app.config['UPLOAD_FOLDER'], safe_name)
+        resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        return resp
 
     with get_db() as conn:
         row = conn.execute(
             'SELECT content_type, data FROM media_files WHERE filename = %s',
-            (filename,)
+            (safe_name,)
         ).fetchone()
     if row and row['data']:
+        raw_bytes = bytes(row['data'])
         try:
             os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
             with open(file_path, 'wb') as f:
-                f.write(bytes(row['data']))
+                f.write(raw_bytes)
         except Exception:
             pass
-        return send_file(io.BytesIO(bytes(row['data'])), mimetype=row['content_type'])
+        resp = send_file(io.BytesIO(raw_bytes), mimetype=row['content_type'])
+        resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        return resp
 
     return jsonify({'error': 'File not found'}), 404
 
@@ -1288,33 +1387,51 @@ def api_upload_avatar():
         return jsonify({'error': 'No image file uploaded'}), 400
 
     file = request.files['file']
-    if file.filename == '':
+    raw_name = file.filename or ''
+    if not raw_name and not (file.mimetype or '').startswith('image/'):
         return jsonify({'error': 'Empty filename'}), 400
 
-    ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else 'jpg'
-    if ext not in ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'jfif']:
-        return jsonify({'error': 'Only JPG, PNG, WEBP, BMP, or GIF images are allowed'}), 400
+    ext = raw_name.rsplit('.', 1)[-1].lower() if '.' in raw_name else ''
+    mime = (file.mimetype or '').lower()
+    allowed_exts = {'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'jfif', 'heic', 'heif', 'avif'}
+    if not mime.startswith('image/') and ext not in allowed_exts:
+        return jsonify({'error': 'Only image files (JPG, PNG, WEBP, GIF) are allowed'}), 400
 
-    out_ext = 'gif' if ext == 'gif' else ('png' if ext == 'png' else 'jpg')
+    raw_bytes = file.read()
+    if not raw_bytes:
+        return jsonify({'error': 'Uploaded image is empty'}), 400
+
+    is_gif = ext == 'gif' or mime == 'image/gif'
+    out_ext = 'gif' if is_gif else ('png' if (ext == 'png' or mime == 'image/png') else 'jpg')
     filename = f"avatar_{uuid.uuid4().hex[:12]}.{out_ext}"
     out_buf = io.BytesIO()
+    processed = False
 
-    try:
-        if out_ext == 'gif':
-            file.seek(0)
-            out_buf.write(file.read())
-        else:
-            img = Image.open(file.stream)
+    if is_gif:
+        out_buf.write(raw_bytes)
+        processed = True
+    else:
+        try:
+            img = Image.open(io.BytesIO(raw_bytes))
             img = ImageOps.exif_transpose(img)
             img.thumbnail((600, 600))
-            if out_ext == 'jpg' and img.mode in ('RGBA', 'P', 'LA'):
+            if out_ext == 'jpg' and img.mode not in ('RGB', 'L'):
                 img = img.convert('RGB')
-            img.save(out_buf, format='PNG' if out_ext == 'png' else 'JPEG', quality=90)
-    except Exception:
-        file.seek(0)
-        out_buf = io.BytesIO(file.read())
+            img.save(out_buf, format='PNG' if out_ext == 'png' else 'JPEG', quality=88, optimize=True)
+            processed = True
+        except Exception:
+            if mime in ('image/jpeg', 'image/png', 'image/webp', 'image/gif'):
+                out_ext = mimetypes.guess_extension(mime).lstrip('.') if mimetypes.guess_extension(mime) else 'jpg'
+                filename = f"avatar_{uuid.uuid4().hex[:12]}.{out_ext}"
+                out_buf = io.BytesIO(raw_bytes)
+                processed = True
 
-    content_type = 'image/gif' if out_ext == 'gif' else ('image/png' if out_ext == 'png' else 'image/jpeg')
+    if not processed:
+        return jsonify({'error': 'Could not read this image format. Please choose a JPG, PNG, or WEBP photo.'}), 400
+
+    content_type = 'image/gif' if out_ext == 'gif' else (
+        'image/png' if out_ext == 'png' else ('image/webp' if out_ext == 'webp' else 'image/jpeg')
+    )
     save_media_file(filename, content_type, out_buf.getvalue())
     avatar_url = f"/static/uploads/{filename}"
 
@@ -1437,17 +1554,127 @@ def api_upload():
         return jsonify({'error': 'No file uploaded'}), 400
 
     file = request.files['file']
-    if file.filename == '':
-        return jsonify({'error': 'Empty filename'}), 400
-
-    ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else 'dat'
-    filename = f"{uuid.uuid4().hex}.{ext}"
     raw_bytes = file.read()
-    guessed_type = file.mimetype or mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+    if not raw_bytes:
+        return jsonify({'error': 'Empty file'}), 400
+
+    raw_name = file.filename or ''
+    mime = (file.mimetype or '').lower()
+    ext = raw_name.rsplit('.', 1)[-1].lower() if '.' in raw_name else ''
+    if not ext or ext == 'blob':
+        guessed_ext = mimetypes.guess_extension(mime) if mime else None
+        ext = (guessed_ext or '.dat').lstrip('.')
+        if ext == 'jpe':
+            ext = 'jpg'
+
+    is_image = mime.startswith('image/') or ext in {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'jfif'}
+    if is_image and ext != 'gif' and mime != 'image/gif':
+        try:
+            img = Image.open(io.BytesIO(raw_bytes))
+            img = ImageOps.exif_transpose(img)
+            if max(img.size) > 1600 or len(raw_bytes) > 1200 * 1024:
+                img.thumbnail((1600, 1600))
+                if img.mode not in ('RGB', 'L'):
+                    img = img.convert('RGB')
+                buf = io.BytesIO()
+                img.save(buf, format='JPEG', quality=85, optimize=True)
+                raw_bytes = buf.getvalue()
+                ext = 'jpg'
+                mime = 'image/jpeg'
+            elif ext in {'heic', 'heif', 'bmp'}:
+                if img.mode not in ('RGB', 'L'):
+                    img = img.convert('RGB')
+                buf = io.BytesIO()
+                img.save(buf, format='JPEG', quality=88, optimize=True)
+                raw_bytes = buf.getvalue()
+                ext = 'jpg'
+                mime = 'image/jpeg'
+        except Exception:
+            pass
+
+    filename = f"{uuid.uuid4().hex}.{ext}"
+    guessed_type = mime or mimetypes.guess_type(filename)[0] or 'application/octet-stream'
     file_size = save_media_file(filename, guessed_type, raw_bytes)
 
     file_url = f"/static/uploads/{filename}"
-    return jsonify({'success': True, 'url': file_url, 'size': file_size})
+    return jsonify({'success': True, 'url': file_url, 'size': file_size, 'content_type': guessed_type})
+
+# Bulk Delete Selected Messages
+@app.route('/api/messages/bulk-delete', methods=['POST'])
+def api_bulk_delete_messages():
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    data = request.get_json() or {}
+    msg_ids = [str(mid) for mid in (data.get('message_ids') or []) if mid]
+    mode = data.get('mode', 'me')  # 'me' or 'everyone'
+    if not msg_ids or mode not in ('me', 'everyone'):
+        return jsonify({'error': 'Invalid request'}), 400
+
+    placeholders = ', '.join(['%s'] * len(msg_ids))
+    deleted_everyone_events = []
+    deleted_me_ids = []
+
+    with get_db() as conn:
+        rows = conn.execute(
+            f'SELECT id, sender_id, receiver_id, group_id, is_unsent FROM messages WHERE id IN ({placeholders})',
+            tuple(msg_ids)
+        ).fetchall()
+
+        if mode == 'everyone':
+            allowed_ids = [r['id'] for r in rows if r['sender_id'] == user_id]
+            if allowed_ids:
+                ph = ', '.join(['%s'] * len(allowed_ids))
+                conn.execute(f'''
+                    UPDATE messages
+                    SET is_unsent = 2, text = 'This message was deleted', msg_type = 'deleted', media_url = NULL
+                    WHERE id IN ({ph})
+                ''', tuple(allowed_ids))
+                for r in rows:
+                    if r['sender_id'] == user_id:
+                        deleted_everyone_events.append(r)
+        else:
+            sender_dm_ids = []
+            receiver_dm_ids = []
+            group_msg_ids = []
+            for r in rows:
+                if r['group_id']:
+                    group_msg_ids.append(r['id'])
+                    deleted_me_ids.append(r['id'])
+                elif r['sender_id'] == user_id:
+                    sender_dm_ids.append(r['id'])
+                    deleted_me_ids.append(r['id'])
+                elif r['receiver_id'] == user_id:
+                    receiver_dm_ids.append(r['id'])
+                    deleted_me_ids.append(r['id'])
+
+            if sender_dm_ids:
+                ph = ', '.join(['%s'] * len(sender_dm_ids))
+                conn.execute(f'UPDATE messages SET deleted_by_sender = 1 WHERE id IN ({ph})', tuple(sender_dm_ids))
+            if receiver_dm_ids:
+                ph = ', '.join(['%s'] * len(receiver_dm_ids))
+                conn.execute(f'UPDATE messages SET deleted_by_receiver = 1 WHERE id IN ({ph})', tuple(receiver_dm_ids))
+            for gid_mid in group_msg_ids:
+                conn.execute('''
+                    INSERT INTO group_deleted_messages (message_id, user_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT (message_id, user_id) DO NOTHING
+                ''', (gid_mid, user_id))
+        conn.commit()
+
+    for r in deleted_everyone_events:
+        payload = {'message_id': r['id']}
+        if r['group_id']:
+            socketio.emit('message_deleted_for_everyone', payload, room=f"group_{r['group_id']}")
+        else:
+            socketio.emit('message_deleted_for_everyone', payload, room=f"user_{r['sender_id']}")
+            socketio.emit('message_deleted_for_everyone', payload, room=f"user_{r['receiver_id']}")
+
+    for mid in deleted_me_ids:
+        socketio.emit('message_deleted_for_me', {'message_id': mid}, room=f"user_{user_id}")
+
+    return jsonify({'success': True, 'count': len(deleted_everyone_events) if mode == 'everyone' else len(deleted_me_ids)})
 
 # Check communication permission before starting WebRTC calls or messages
 @app.route('/api/users/can-communicate/<target_id>')
@@ -2028,7 +2255,7 @@ def api_clear_group_chat(group_id):
 def api_toggle_pin_group(group_id):
     return api_toggle_pin_chat(f"group:{group_id}")
 
-# Chats Overview (DMs + Groups sorted by pinned & latest activity)
+# Chats Overview (DMs + Groups sorted by pinned & latest activity, bulk-loaded without N+1 queries)
 @app.route('/api/chats')
 def api_get_chats():
     user_id = session.get('user_id')
@@ -2039,121 +2266,186 @@ def api_get_chats():
         me = conn.execute('SELECT read_receipts FROM users WHERE id = %s', (user_id,)).fetchone()
         my_read_receipts = bool(me['read_receipts']) if me and me['read_receipts'] is not None else True
 
-        rows = conn.execute('''
-            SELECT DISTINCT
-                CASE WHEN sender_id = %s THEN receiver_id ELSE sender_id END as other_id
-            FROM messages
-            WHERE group_id IS NULL
-              AND is_unsent != 1
-              AND (
-                (sender_id = %s AND deleted_by_sender = 0) OR
-                (receiver_id = %s AND deleted_by_receiver = 0)
-              )
-        ''', (user_id, user_id, user_id)).fetchall()
+        # Bulk-load pinned chats for user
+        pinned_map = {}
+        for pr in conn.execute('SELECT other_id, pinned_at FROM pinned_chats WHERE user_id = %s', (user_id,)).fetchall():
+            pinned_map[pr['other_id']] = pr['pinned_at'] or ''
 
-        chats = []
-        for r in rows:
-            other_id = r['other_id']
-            other_user = conn.execute('''
-                SELECT id, email, username, name, avatar, about, is_private, status, is_online, read_receipts
-                FROM users WHERE id = %s
-            ''', (other_id,)).fetchone()
-
-            if not other_user:
-                continue
-
-            other_dict = dict(other_user)
-            other_dict['connection_status'] = get_connection_status(conn, user_id, other_id)
-            blocked_by_me, blocked_me = get_block_flags(conn, user_id, other_id)
-            other_dict['is_blocked_by_me'] = blocked_by_me
-            other_dict['has_blocked_me'] = blocked_me
-
-            pinned_row = conn.execute(
-                'SELECT pinned_at FROM pinned_chats WHERE user_id = %s AND other_id = %s',
-                (user_id, other_id)
-            ).fetchone()
-
-            last_msg = conn.execute('''
-                SELECT text, msg_type, created_at, sender_id, is_read, is_edited, is_forwarded, is_unsent
+        # Bulk-load latest visible DM message per peer using window function (works in PostgreSQL & SQLite 3.25+)
+        last_dm_rows = conn.execute('''
+            WITH ranked_dm AS (
+                SELECT
+                    CASE WHEN sender_id = %s THEN receiver_id ELSE sender_id END AS other_id,
+                    text, msg_type, created_at, sender_id, is_read, is_edited, is_forwarded, is_unsent,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY CASE WHEN sender_id = %s THEN receiver_id ELSE sender_id END
+                        ORDER BY created_at DESC, id DESC
+                    ) AS rn
                 FROM messages
                 WHERE group_id IS NULL
                   AND is_unsent != 1
                   AND (
-                    (sender_id = %s AND receiver_id = %s AND deleted_by_sender = 0) OR
-                    (sender_id = %s AND receiver_id = %s AND deleted_by_receiver = 0)
+                    (sender_id = %s AND deleted_by_sender = 0) OR
+                    (receiver_id = %s AND deleted_by_receiver = 0)
                   )
-                ORDER BY created_at DESC
-                LIMIT 1
-            ''', (user_id, other_id, other_id, user_id)).fetchone()
+            )
+            SELECT other_id, text, msg_type, created_at, sender_id, is_read, is_edited, is_forwarded, is_unsent
+            FROM ranked_dm
+            WHERE rn = 1
+        ''', (user_id, user_id, user_id, user_id)).fetchall()
 
-            unread_count = conn.execute('''
-                SELECT COUNT(*) as count
-                FROM messages
-                WHERE group_id IS NULL AND sender_id = %s AND receiver_id = %s AND is_read = 0 AND is_unsent = 0 AND deleted_by_receiver = 0
-            ''', (other_id, user_id)).fetchone()['count']
+        chats = []
+        peer_ids = [r['other_id'] for r in last_dm_rows if r['other_id']]
+        if peer_ids:
+            ph = ', '.join(['%s'] * len(peer_ids))
+            users_map = {
+                u['id']: dict(u)
+                for u in conn.execute(f'''
+                    SELECT id, email, username, name, avatar, about, is_private, status, is_online, read_receipts
+                    FROM users WHERE id IN ({ph})
+                ''', tuple(peer_ids)).fetchall()
+            }
 
-            last_msg_dict = dict(last_msg) if last_msg else None
-            if last_msg_dict and not (my_read_receipts and bool(other_dict.get('read_receipts', 1))):
-                last_msg_dict['is_read'] = 0
+            blocked_by_me_set = set()
+            blocked_me_set = set()
+            for br in conn.execute(
+                'SELECT blocker_id, blocked_id FROM blocked_users WHERE blocker_id = %s OR blocked_id = %s',
+                (user_id, user_id)
+            ).fetchall():
+                if br['blocker_id'] == user_id:
+                    blocked_by_me_set.add(br['blocked_id'])
+                else:
+                    blocked_me_set.add(br['blocker_id'])
 
-            chats.append({
-                'chat_type': 'dm',
-                'other_user': other_dict,
-                'last_message': last_msg_dict,
-                'unread_count': unread_count,
-                'is_pinned': bool(pinned_row),
-                'pinned_at': pinned_row['pinned_at'] if pinned_row else '',
-                'sort_time': last_msg_dict['created_at'] if last_msg_dict else ''
-            })
+            conn_status_map = {}
+            for cr in conn.execute(
+                'SELECT sender_id, receiver_id, status FROM connect_requests WHERE sender_id = %s OR receiver_id = %s',
+                (user_id, user_id)
+            ).fetchall():
+                peer = cr['receiver_id'] if cr['sender_id'] == user_id else cr['sender_id']
+                conn_status_map[peer] = cr['status']
 
-        # Groups user belongs to
+            unread_dm_map = {
+                ur['sender_id']: ur['count']
+                for ur in conn.execute('''
+                    SELECT sender_id, COUNT(*) AS count
+                    FROM messages
+                    WHERE group_id IS NULL AND receiver_id = %s
+                      AND is_read = 0 AND is_unsent = 0 AND deleted_by_receiver = 0
+                    GROUP BY sender_id
+                ''', (user_id,)).fetchall()
+            }
+
+            for r in last_dm_rows:
+                other_id = r['other_id']
+                other_dict = users_map.get(other_id)
+                if not other_dict:
+                    continue
+                other_dict['connection_status'] = conn_status_map.get(other_id, 'none')
+                other_dict['is_blocked_by_me'] = other_id in blocked_by_me_set
+                other_dict['has_blocked_me'] = other_id in blocked_me_set
+
+                last_msg_dict = {
+                    'text': r['text'],
+                    'msg_type': r['msg_type'],
+                    'created_at': r['created_at'],
+                    'sender_id': r['sender_id'],
+                    'is_read': r['is_read'],
+                    'is_edited': r['is_edited'],
+                    'is_forwarded': r['is_forwarded'],
+                    'is_unsent': r['is_unsent'],
+                }
+                if not (my_read_receipts and bool(other_dict.get('read_receipts', 1))):
+                    last_msg_dict['is_read'] = 0
+
+                is_pinned = other_id in pinned_map
+                chats.append({
+                    'chat_type': 'dm',
+                    'other_user': other_dict,
+                    'last_message': last_msg_dict,
+                    'unread_count': unread_dm_map.get(other_id, 0),
+                    'is_pinned': is_pinned,
+                    'pinned_at': pinned_map.get(other_id, ''),
+                    'sort_time': last_msg_dict['created_at'] or ''
+                })
+
+        # Groups user belongs to (bulk-loaded)
         group_rows = conn.execute('''
-            SELECT g.*, COALESCE(gr.last_read_at, '1970-01-01 00:00:00') as last_read_at
+            SELECT g.*, COALESCE(gr.last_read_at, '1970-01-01 00:00:00') as last_read_at,
+                   (SELECT COUNT(*) FROM group_members gm2 WHERE gm2.group_id = g.id) AS member_count
             FROM groups g
             JOIN group_members gm ON g.id = gm.group_id
             LEFT JOIN group_member_reads gr ON g.id = gr.group_id AND gr.user_id = %s
             WHERE gm.user_id = %s
         ''', (user_id, user_id)).fetchall()
 
-        for g in group_rows:
-            gid = g['id']
-            g_dict = dict(g)
-            member_count = conn.execute('SELECT COUNT(*) as c FROM group_members WHERE group_id = %s', (gid,)).fetchone()['c']
-            g_dict['member_count'] = member_count
+        if group_rows:
+            gids = [g['id'] for g in group_rows]
+            g_ph = ', '.join(['%s'] * len(gids))
 
-            pinned_row = conn.execute(
-                'SELECT pinned_at FROM pinned_chats WHERE user_id = %s AND other_id = %s',
-                (user_id, f"group:{gid}")
-            ).fetchone()
+            last_grp_map = {}
+            for r in conn.execute(f'''
+                WITH ranked_grp AS (
+                    SELECT m.group_id, m.text, m.msg_type, m.created_at, m.sender_id,
+                           m.is_edited, m.is_forwarded, m.is_unsent, u.name AS sender_name,
+                           ROW_NUMBER() OVER (PARTITION BY m.group_id ORDER BY m.created_at DESC) AS rn
+                    FROM messages m
+                    LEFT JOIN users u ON m.sender_id = u.id
+                    WHERE m.group_id IN ({g_ph})
+                      AND m.is_unsent != 1
+                      AND NOT EXISTS (
+                          SELECT 1 FROM group_deleted_messages gdm
+                          WHERE gdm.message_id = m.id AND gdm.user_id = %s
+                      )
+                )
+                SELECT group_id, text, msg_type, created_at, sender_id, is_edited, is_forwarded, is_unsent, sender_name
+                FROM ranked_grp
+                WHERE rn = 1
+            ''', tuple(gids) + (user_id,)).fetchall():
+                last_grp_map[r['group_id']] = {
+                    'text': r['text'],
+                    'msg_type': r['msg_type'],
+                    'created_at': r['created_at'],
+                    'sender_id': r['sender_id'],
+                    'is_edited': r['is_edited'],
+                    'is_forwarded': r['is_forwarded'],
+                    'is_unsent': r['is_unsent'],
+                    'sender_name': r['sender_name'],
+                }
 
-            last_msg = conn.execute('''
-                SELECT m.text, m.msg_type, m.created_at, m.sender_id, m.is_edited, m.is_forwarded, m.is_unsent, u.name as sender_name
-                FROM messages m
-                LEFT JOIN users u ON m.sender_id = u.id
-                WHERE m.group_id = %s AND m.is_unsent != 1
-                  AND m.id NOT IN (SELECT message_id FROM group_deleted_messages WHERE user_id = %s)
-                ORDER BY m.created_at DESC
-                LIMIT 1
-            ''', (gid, user_id)).fetchone()
+            unread_grp_map = {
+                ur['group_id']: ur['count']
+                for ur in conn.execute(f'''
+                    SELECT m.group_id, COUNT(*) AS count
+                    FROM messages m
+                    LEFT JOIN group_member_reads gr ON m.group_id = gr.group_id AND gr.user_id = %s
+                    WHERE m.group_id IN ({g_ph})
+                      AND m.sender_id != %s
+                      AND m.is_unsent = 0
+                      AND m.created_at > COALESCE(gr.last_read_at, '1970-01-01 00:00:00')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM group_deleted_messages gdm
+                          WHERE gdm.message_id = m.id AND gdm.user_id = %s
+                      )
+                    GROUP BY m.group_id
+                ''', (user_id,) + tuple(gids) + (user_id, user_id)).fetchall()
+            }
 
-            unread_count = conn.execute('''
-                SELECT COUNT(*) as count
-                FROM messages
-                WHERE group_id = %s AND sender_id != %s AND is_unsent = 0
-                  AND created_at > %s
-                  AND id NOT IN (SELECT message_id FROM group_deleted_messages WHERE user_id = %s)
-            ''', (gid, user_id, g['last_read_at'], user_id)).fetchone()['count']
-
-            last_msg_dict = dict(last_msg) if last_msg else None
-            chats.append({
-                'chat_type': 'group',
-                'group': g_dict,
-                'last_message': last_msg_dict,
-                'unread_count': unread_count,
-                'is_pinned': bool(pinned_row),
-                'pinned_at': pinned_row['pinned_at'] if pinned_row else '',
-                'sort_time': last_msg_dict['created_at'] if last_msg_dict else g['created_at']
-            })
+            for g in group_rows:
+                gid = g['id']
+                g_dict = dict(g)
+                pin_key = f"group:{gid}"
+                is_pinned = pin_key in pinned_map
+                last_msg_dict = last_grp_map.get(gid)
+                chats.append({
+                    'chat_type': 'group',
+                    'group': g_dict,
+                    'last_message': last_msg_dict,
+                    'unread_count': unread_grp_map.get(gid, 0),
+                    'is_pinned': is_pinned,
+                    'pinned_at': pinned_map.get(pin_key, ''),
+                    'sort_time': last_msg_dict['created_at'] if last_msg_dict else g['created_at']
+                })
 
         chats.sort(
             key=lambda c: (
@@ -2226,7 +2518,7 @@ def api_clear_chat(other_id):
 
     return jsonify({'success': True})
 
-# Call history & already chatted/called contacts grouped cleanly
+# Call history & already chatted/called contacts grouped cleanly (bulk-loaded)
 @app.route('/api/calls')
 def api_get_calls():
     user_id = session.get('user_id')
@@ -2244,21 +2536,45 @@ def api_get_calls():
         contacts = get_communicated_users(conn, user_id)
 
         known_ids = {c['id'] for c in contacts}
+        extra_ids = []
         for c in calls:
             other_id = c['receiver_id'] if c['caller_id'] == user_id else c['caller_id']
-            if other_id not in known_ids:
-                u_row = conn.execute('''
-                    SELECT id, email, username, name, avatar, about, is_private, status, is_online
-                    FROM users WHERE id = %s
-                ''', (other_id,)).fetchone()
-                if u_row:
-                    u_dict = dict(u_row)
-                    b_me, b_other = get_block_flags(conn, user_id, other_id)
-                    u_dict['is_blocked_by_me'] = b_me
-                    u_dict['has_blocked_me'] = b_other
-                    u_dict['connection_status'] = get_connection_status(conn, user_id, other_id)
-                    contacts.append(u_dict)
-                    known_ids.add(other_id)
+            if other_id and other_id not in known_ids and other_id not in extra_ids:
+                extra_ids.append(other_id)
+
+        if extra_ids:
+            ph = ', '.join(['%s'] * len(extra_ids))
+            extra_rows = conn.execute(f'''
+                SELECT id, email, username, name, avatar, about, is_private, status, is_online
+                FROM users WHERE id IN ({ph})
+            ''', tuple(extra_ids)).fetchall()
+
+            blocked_by_me_set = set()
+            blocked_me_set = set()
+            for br in conn.execute(
+                'SELECT blocker_id, blocked_id FROM blocked_users WHERE blocker_id = %s OR blocked_id = %s',
+                (user_id, user_id)
+            ).fetchall():
+                if br['blocker_id'] == user_id:
+                    blocked_by_me_set.add(br['blocked_id'])
+                else:
+                    blocked_me_set.add(br['blocker_id'])
+
+            conn_status_map = {}
+            for cr in conn.execute(
+                'SELECT sender_id, receiver_id, status FROM connect_requests WHERE sender_id = %s OR receiver_id = %s',
+                (user_id, user_id)
+            ).fetchall():
+                peer = cr['receiver_id'] if cr['sender_id'] == user_id else cr['sender_id']
+                conn_status_map[peer] = cr['status']
+
+            for u_row in extra_rows:
+                u_dict = dict(u_row)
+                uid = u_dict['id']
+                u_dict['is_blocked_by_me'] = uid in blocked_by_me_set
+                u_dict['has_blocked_me'] = uid in blocked_me_set
+                u_dict['connection_status'] = conn_status_map.get(uid, 'none')
+                contacts.append(u_dict)
 
     return jsonify({'calls': [dict(c) for c in calls], 'contacts': contacts})
 
@@ -2352,6 +2668,7 @@ def handle_send_message(data):
     sender_id = data.get('sender_id')
     receiver_id = data.get('receiver_id')
     group_id = data.get('group_id')
+    client_msg_id = data.get('client_msg_id')
     text = data.get('text', '')
     msg_type = data.get('type', 'text')
     media_url = data.get('media_url')
@@ -2366,22 +2683,29 @@ def handle_send_message(data):
     if not sender_id or (not receiver_id and not group_id):
         return
 
+    now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f')
+    msg_id = str(uuid.uuid4())
+
     with get_db() as conn:
         if group_id:
-            group = conn.execute('SELECT * FROM groups WHERE id = %s', (group_id,)).fetchone()
-            if not group:
-                emit('message_error', {'error': 'Group not found'}, room=request.sid)
+            group_row = conn.execute('''
+                SELECT g.admin_id, g.admin_only_messages,
+                       EXISTS(SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = %s) AS is_member,
+                       u.name AS sender_name, u.avatar AS sender_avatar
+                FROM groups g
+                LEFT JOIN users u ON u.id = %s
+                WHERE g.id = %s
+            ''', (sender_id, sender_id, group_id)).fetchone()
+            if not group_row:
+                emit('message_error', {'error': 'Group not found', 'client_msg_id': client_msg_id}, room=request.sid)
                 return
-            member = conn.execute('SELECT 1 FROM group_members WHERE group_id = %s AND user_id = %s', (group_id, sender_id)).fetchone()
-            if not member:
-                emit('message_error', {'error': 'You are not a member of this group'}, room=request.sid)
+            if not group_row['is_member']:
+                emit('message_error', {'error': 'You are not a member of this group', 'client_msg_id': client_msg_id}, room=request.sid)
                 return
-            if group['admin_only_messages'] and group['admin_id'] != sender_id:
-                emit('message_error', {'error': 'Only the group admin can send messages in this group.'}, room=request.sid)
+            if group_row['admin_only_messages'] and group_row['admin_id'] != sender_id:
+                emit('message_error', {'error': 'Only the group admin can send messages in this group.', 'client_msg_id': client_msg_id}, room=request.sid)
                 return
 
-            msg_id = str(uuid.uuid4())
-            now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
             conn.execute('''
                 INSERT INTO messages (
                     id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, file_size, duration,
@@ -2395,24 +2719,44 @@ def handle_send_message(data):
                 is_forwarded, reply_to_id, reply_to_text, reply_to_sender, reply_to_type, now
             ))
             conn.commit()
-            msg = conn.execute('''
-                SELECT m.*, u.name as sender_name, u.avatar as sender_avatar
-                FROM messages m LEFT JOIN users u ON m.sender_id = u.id
-                WHERE m.id = %s
-            ''', (msg_id,)).fetchone()
-            msg_dict = dict(msg)
+            msg_dict = {
+                'id': msg_id,
+                'client_msg_id': client_msg_id,
+                'chat_id': f"group_{group_id}",
+                'sender_id': sender_id,
+                'receiver_id': group_id,
+                'group_id': group_id,
+                'sender_name': group_row['sender_name'],
+                'sender_avatar': group_row['sender_avatar'],
+                'text': text,
+                'msg_type': msg_type,
+                'media_url': media_url,
+                'file_size': file_size,
+                'duration': duration,
+                'reactions': '{}',
+                'is_read': 0,
+                'is_edited': 0,
+                'is_unsent': 0,
+                'is_forwarded': is_forwarded,
+                'deleted_by_sender': 0,
+                'deleted_by_receiver': 0,
+                'reply_to_id': reply_to_id,
+                'reply_to_text': reply_to_text,
+                'reply_to_sender': reply_to_sender,
+                'reply_to_type': reply_to_type,
+                'created_at': now,
+                'updated_at': None,
+            }
             emit('new_message', msg_dict, room=f"group_{group_id}")
             return
 
         allowed, err_msg = can_communicate(conn, sender_id, receiver_id)
         if not allowed:
-            emit('message_error', {'error': err_msg, 'receiver_id': receiver_id}, room=request.sid)
+            emit('message_error', {'error': err_msg, 'receiver_id': receiver_id, 'client_msg_id': client_msg_id}, room=request.sid)
             return
 
-        msg_id = str(uuid.uuid4())
         chat_id = get_chat_id(sender_id, receiver_id)
-        now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
-
+        sender_row = conn.execute('SELECT name, avatar FROM users WHERE id = %s', (sender_id,)).fetchone()
         conn.execute('''
             INSERT INTO messages (
                 id, chat_id, sender_id, receiver_id, group_id, text, msg_type, media_url, file_size, duration,
@@ -2427,8 +2771,34 @@ def handle_send_message(data):
         ))
         conn.commit()
 
-        msg = conn.execute('SELECT * FROM messages WHERE id = %s', (msg_id,)).fetchone()
-        msg_dict = dict(msg)
+        msg_dict = {
+            'id': msg_id,
+            'client_msg_id': client_msg_id,
+            'chat_id': chat_id,
+            'sender_id': sender_id,
+            'receiver_id': receiver_id,
+            'group_id': None,
+            'sender_name': sender_row['name'] if sender_row else 'User',
+            'sender_avatar': sender_row['avatar'] if sender_row else 'avatar_1',
+            'text': text,
+            'msg_type': msg_type,
+            'media_url': media_url,
+            'file_size': file_size,
+            'duration': duration,
+            'reactions': '{}',
+            'is_read': 0,
+            'is_edited': 0,
+            'is_unsent': 0,
+            'is_forwarded': is_forwarded,
+            'deleted_by_sender': 0,
+            'deleted_by_receiver': 0,
+            'reply_to_id': reply_to_id,
+            'reply_to_text': reply_to_text,
+            'reply_to_sender': reply_to_sender,
+            'reply_to_type': reply_to_type,
+            'created_at': now,
+            'updated_at': None,
+        }
 
     emit('new_message', msg_dict, room=f"user_{sender_id}")
     emit('new_message', msg_dict, room=f"user_{receiver_id}")

@@ -20,11 +20,18 @@ let typingTimeout = null;
 let editingMessageId = null;
 let replyingToMessage = null;
 let messageToForward = null;
+let messagesToForwardBulk = null;
 let currentQrDataUrl = null;
 let showReadTicksForChat = true;
 let callsContactsCache = [];
 let callsSearchQuery = '';
 let currentCallsTabFilter = 'all';
+let isSelectMode = false;
+let selectedMessageIds = new Set();
+let localMediaPreviewMap = {};
+let swRegistration = null;
+let unreadNotificationsCount = 0;
+let navigationListenersBound = false;
 
 const AVATAR_PRESETS = [
     { id: 'avatar_1',  emoji: '🦊', label: 'Fox' },
@@ -75,7 +82,7 @@ function renderAvatarHtml(avatarUrl, sizeClass = 'avatar-medium', statusIndicato
 
 function updateAvatarElement(element, avatarUrl) {
     if (!element) return;
-    const isImage = avatarUrl && (avatarUrl.startsWith('/') || avatarUrl.startsWith('http'));
+    const isImage = avatarUrl && (avatarUrl.startsWith('/') || avatarUrl.startsWith('http') || avatarUrl.startsWith('data:') || avatarUrl.startsWith('blob:'));
     if (isImage) {
         element.className = element.className.replace(/avatar-preset-\d+/g, '').trim();
         element.innerHTML = `<img src="${avatarUrl}" alt="Avatar">`;
@@ -83,6 +90,222 @@ function updateAvatarElement(element, avatarUrl) {
         element.innerHTML = getAvatarEmoji(avatarUrl || 'avatar_1');
         element.className = element.className.replace(/avatar-preset-\d+/g, '').trim() + ` ${getAvatarClass(avatarUrl || 'avatar_1')}`;
     }
+}
+
+// ==============================================================
+// LOADING OVERLAYS & DEVICE NOTIFICATIONS (WEB + ANDROID APP)
+// ==============================================================
+function hideBootLoader() {
+    const el = document.getElementById('app-boot-loader');
+    if (el) el.classList.add('hidden');
+}
+
+function showActionLoader(text = 'Please wait...') {
+    const el = document.getElementById('global-action-loader');
+    const txt = document.getElementById('global-action-loader-text');
+    if (txt) txt.textContent = text;
+    if (el) el.classList.remove('hidden');
+}
+
+function hideActionLoader() {
+    const el = document.getElementById('global-action-loader');
+    if (el) el.classList.add('hidden');
+}
+
+function isSoundEnabled() {
+    const saved = localStorage.getItem('chatpulse_sound');
+    if (saved !== null) return saved === 'true';
+    const el = document.getElementById('setting-sound');
+    return el ? el.checked : true;
+}
+
+function saveSoundPreference(enabled) {
+    localStorage.setItem('chatpulse_sound', String(Boolean(enabled)));
+}
+
+function isDeviceNotifEnabled() {
+    const saved = localStorage.getItem('chatpulse_push_notif');
+    if (saved === null) return true;
+    return saved === 'true';
+}
+
+function playNotificationChime() {
+    if (!isSoundEnabled()) return;
+    try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(784, ctx.currentTime);
+        osc.frequency.setValueAtTime(1046, ctx.currentTime + 0.08);
+        gain.gain.setValueAtTime(0.001, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.08, ctx.currentTime + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.24);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.26);
+        setTimeout(() => { try { ctx.close(); } catch (_) {} }, 350);
+    } catch (_) {}
+}
+
+async function registerServiceWorkerAndSyncNotifUI() {
+    if ('serviceWorker' in navigator) {
+        try {
+            swRegistration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+            navigator.serviceWorker.addEventListener('message', (event) => {
+                if (event.data && event.data.type === 'notification_click') {
+                    const d = event.data.data || {};
+                    if (d.sender_id) openChatByUserId(d.sender_id);
+                    else if (d.group_id) {
+                        const grp = allChatsCache.find(c => c.chat_type === 'group' && c.group.id === d.group_id);
+                        if (grp) openGroup(grp.group);
+                    }
+                }
+            });
+        } catch (e) {
+            console.log('Service worker unavailable:', e);
+        }
+    }
+    syncNotificationSettingsUI();
+}
+
+function syncNotificationSettingsUI() {
+    const toggle = document.getElementById('setting-push-notifications');
+    const statusEl = document.getElementById('notif-permission-status');
+    const enabled = isDeviceNotifEnabled();
+    const hasAndroidBridge = Boolean(window.AndroidBridge || window.Android);
+    const perm = ('Notification' in window) ? Notification.permission : 'unsupported';
+
+    if (toggle) {
+        toggle.checked = enabled && (hasAndroidBridge || perm !== 'denied');
+    }
+    if (statusEl) {
+        if (hasAndroidBridge) statusEl.textContent = 'Android App Active';
+        else if (perm === 'granted') statusEl.textContent = 'Allowed • Tap to test';
+        else if (perm === 'denied') statusEl.textContent = 'Blocked in browser';
+        else statusEl.textContent = 'Tap to enable & test';
+    }
+}
+
+async function toggleDeviceNotifications(checked) {
+    localStorage.setItem('chatpulse_push_notif', String(Boolean(checked)));
+    if (checked && ('Notification' in window) && Notification.permission === 'default') {
+        try {
+            const result = await Notification.requestPermission();
+            if (result === 'granted') {
+                showToast('Notifications enabled!');
+            } else if (result === 'denied') {
+                showToast('Browser blocked notifications. Allow them in site settings.', true);
+            }
+        } catch (_) {}
+    } else if (checked) {
+        showToast('Device notifications enabled!');
+    } else {
+        showToast('Device notifications muted');
+    }
+    syncNotificationSettingsUI();
+}
+
+async function sendTestDeviceNotification() {
+    localStorage.setItem('chatpulse_push_notif', 'true');
+    if (('Notification' in window) && Notification.permission === 'default') {
+        try { await Notification.requestPermission(); } catch (_) {}
+    }
+    syncNotificationSettingsUI();
+    await notifyDevice('ChatPulse Notifications Active', 'You will receive alerts for new messages, calls & requests.', { kind: 'test' }, true);
+    showToast('Test notification triggered!');
+}
+
+async function notifyDevice(title, body, data = {}, force = false) {
+    if (!force && !isDeviceNotifEnabled()) return;
+    playNotificationChime();
+
+    // 1. Android WebView native bridge (for wrapped Android APK / app)
+    try {
+        if (window.AndroidBridge && typeof window.AndroidBridge.showNotification === 'function') {
+            window.AndroidBridge.showNotification(title, body, JSON.stringify(data || {}));
+            return;
+        }
+        if (window.Android && typeof window.Android.showNotification === 'function') {
+            window.Android.showNotification(title, body, JSON.stringify(data || {}));
+            return;
+        }
+    } catch (_) {}
+
+    // 2. Web / PWA / Chrome Custom Tab / Android TWA Notification
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    const isPageHidden = document.hidden || !document.hasFocus();
+    if (!force && !isPageHidden) return;
+
+    const options = {
+        body: body || '',
+        icon: '/static/icon.svg',
+        badge: '/static/icon.svg',
+        tag: data.tag || `chatpulse_${data.kind || 'alert'}_${Date.now()}`,
+        renotify: true,
+        data: { ...data, url: window.location.origin + '/' }
+    };
+
+    try {
+        if (swRegistration && swRegistration.showNotification) {
+            await swRegistration.showNotification(title, options);
+            return;
+        }
+        const n = new Notification(title, options);
+        n.onclick = () => {
+            window.focus();
+            n.close();
+            if (data.sender_id) openChatByUserId(data.sender_id);
+        };
+    } catch (_) {}
+}
+
+function updateAppUnreadIndicators() {
+    const totalChatUnread = allChatsCache.reduce((sum, c) => sum + (c.unread_count || 0), 0);
+    const totalUnread = totalChatUnread + unreadNotificationsCount;
+    document.title = totalUnread > 0 ? `(${totalUnread}) ChatPulse` : 'ChatPulse • Realtime Chats, Calls & Video';
+    if (navigator.setAppBadge) {
+        if (totalUnread > 0) navigator.setAppBadge(totalUnread).catch(() => {});
+        else if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
+    }
+}
+
+// Compress & convert gallery/camera images (handles huge 12MP & HEIC/WebP mobile photos smoothly)
+async function prepareImageForUpload(file, maxDim = 1600, quality = 0.85) {
+    if (!file || !file.type || !file.type.startsWith('image/') || file.type === 'image/gif') {
+        return file;
+    }
+    try {
+        const bitmap = typeof createImageBitmap === 'function' ? await createImageBitmap(file) : null;
+        if (bitmap) {
+            let { width, height } = bitmap;
+            if (width <= maxDim && height <= maxDim && file.size <= 700 * 1024 && (file.type === 'image/jpeg' || file.type === 'image/png' || file.type === 'image/webp')) {
+                bitmap.close?.();
+                return file;
+            }
+            const scale = Math.min(1, maxDim / Math.max(width, height));
+            const targetW = Math.max(1, Math.round(width * scale));
+            const targetH = Math.max(1, Math.round(height * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = targetW;
+            canvas.height = targetH;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+            bitmap.close?.();
+
+            const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+            if (blob && blob.size > 0) {
+                const baseName = (file.name || 'photo').replace(/\.[^.]+$/, '');
+                return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg', lastModified: Date.now() });
+            }
+        }
+    } catch (err) {
+        console.log('Client image optimization skipped, uploading raw file:', err);
+    }
+    return file;
 }
 
 // ==============================================================
@@ -108,6 +331,7 @@ function showToast(message, isError = false) {
 document.addEventListener('DOMContentLoaded', async () => {
     setupOtpDigitInputs();
     setupAvatarPresets();
+    registerServiceWorkerAndSyncNotifUI();
     await checkAuth();
 });
 
@@ -123,6 +347,8 @@ async function checkAuth() {
         }
     } catch (e) {
         showAuthView('email');
+    } finally {
+        hideBootLoader();
     }
 }
 
@@ -335,20 +561,23 @@ function triggerSetupAvatarUpload() {
 }
 
 async function handleSetupAvatarFile(e) {
-    const file = e.target.files[0];
-    if (!file) return;
+    const rawFile = e.target.files[0];
+    e.target.value = '';
+    if (!rawFile) return;
 
-    const formData = new FormData();
-    formData.append('file', file);
-
+    const previewEl = document.getElementById('setup-avatar-display');
+    if (previewEl) previewEl.classList.add('avatar-uploading');
     showToast('Uploading photo from gallery...');
     try {
+        const file = await prepareImageForUpload(rawFile, 640, 0.88);
+        const formData = new FormData();
+        formData.append('file', file);
         const res = await fetch('/api/profile/upload-avatar', { method: 'POST', body: formData });
         const data = await res.json();
         if (res.ok) {
             selectedSetupAvatar = data.avatar_url;
             currentUser = data.user;
-            updateAvatarElement(document.getElementById('setup-avatar-display'), data.avatar_url);
+            updateAvatarElement(previewEl, data.avatar_url);
             document.querySelectorAll('#setup-avatar-presets .avatar-preset-item').forEach(i => i.classList.remove('selected'));
             showToast('Profile photo ready!');
         } else {
@@ -356,6 +585,8 @@ async function handleSetupAvatarFile(e) {
         }
     } catch (err) {
         showToast('Failed to upload image', true);
+    } finally {
+        if (previewEl) previewEl.classList.remove('avatar-uploading');
     }
 }
 
@@ -392,23 +623,36 @@ function triggerProfileHeroAvatarUpload() {
 }
 
 async function handleHeroAvatarUpload(e) {
-    const file = e.target.files[0];
-    if (!file) return;
+    const rawFile = e.target.files[0];
+    e.target.value = '';
+    if (!rawFile) return;
 
-    const formData = new FormData();
-    formData.append('file', file);
-
+    const heroEl = document.getElementById('profile-hero-avatar');
+    const localThumb = URL.createObjectURL(rawFile);
+    updateAvatarElement(heroEl, localThumb);
+    if (heroEl) heroEl.classList.add('avatar-uploading');
     showToast('Updating profile photo...');
+
     try {
+        const file = await prepareImageForUpload(rawFile, 640, 0.88);
+        const formData = new FormData();
+        formData.append('file', file);
         const res = await fetch('/api/profile/upload-avatar', { method: 'POST', body: formData });
         const data = await res.json();
-        if (res.ok) {
+        if (res.ok && data.user) {
             currentUser = data.user;
             updateProfileView();
             showToast('Profile picture updated successfully!');
+        } else {
+            updateProfileView();
+            showToast(data.error || 'Failed to update profile picture', true);
         }
     } catch (err) {
-        showToast('Failed to update profile picture');
+        updateProfileView();
+        showToast('Failed to update profile picture', true);
+    } finally {
+        if (heroEl) heroEl.classList.remove('avatar-uploading');
+        URL.revokeObjectURL(localThumb);
     }
 }
 
@@ -417,25 +661,38 @@ function triggerEditAvatarUpload() {
 }
 
 async function handleEditAvatarUpload(e) {
-    const file = e.target.files[0];
-    if (!file) return;
+    const rawFile = e.target.files[0];
+    e.target.value = '';
+    if (!rawFile) return;
 
-    const formData = new FormData();
-    formData.append('file', file);
-
+    const editEl = document.getElementById('edit-avatar-display');
+    const localThumb = URL.createObjectURL(rawFile);
+    updateAvatarElement(editEl, localThumb);
+    if (editEl) editEl.classList.add('avatar-uploading');
     showToast('Uploading avatar from gallery...');
+
     try {
+        const file = await prepareImageForUpload(rawFile, 640, 0.88);
+        const formData = new FormData();
+        formData.append('file', file);
         const res = await fetch('/api/profile/upload-avatar', { method: 'POST', body: formData });
         const data = await res.json();
-        if (res.ok) {
+        if (res.ok && data.user) {
             selectedEditAvatar = data.avatar_url;
             currentUser = data.user;
-            updateAvatarElement(document.getElementById('edit-avatar-display'), data.avatar_url);
+            updateAvatarElement(editEl, data.avatar_url);
             updateProfileView();
             showToast('Photo uploaded!');
+        } else {
+            updateAvatarElement(editEl, selectedEditAvatar);
+            showToast(data.error || 'Failed to upload avatar', true);
         }
     } catch (err) {
-        showToast('Failed to upload avatar');
+        updateAvatarElement(editEl, selectedEditAvatar);
+        showToast('Failed to upload avatar', true);
+    } finally {
+        if (editEl) editEl.classList.remove('avatar-uploading');
+        URL.revokeObjectURL(localThumb);
     }
 }
 
@@ -446,6 +703,7 @@ async function handleCompleteSetup(e) {
     const about = document.getElementById('setup-about').value.trim();
     const isPrivate = document.getElementById('setup-is-private').checked;
 
+    showActionLoader('Setting up your account...');
     try {
         const res = await fetch('/api/profile/update', {
             method: 'POST',
@@ -463,10 +721,12 @@ async function handleCompleteSetup(e) {
             currentUser = data.user;
             initApp();
         } else {
-            showToast(data.error || 'Failed to complete profile');
+            showToast(data.error || 'Failed to complete profile', true);
         }
     } catch (err) {
-        showToast('Error saving profile');
+        showToast('Error saving profile', true);
+    } finally {
+        hideActionLoader();
     }
 }
 
@@ -478,7 +738,21 @@ function initApp() {
     document.getElementById('app-shell').classList.remove('hidden');
 
     updateProfileView();
+    syncNotificationSettingsUI();
     initSocket();
+
+    const chatsContainer = document.getElementById('chats-list-container');
+    if (chatsContainer && allChatsCache.length === 0) {
+        chatsContainer.innerHTML = `
+            <div class="list-loading-skeleton">
+                <div class="skeleton-row"><span></span><div><b></b><i></i></div></div>
+                <div class="skeleton-row"><span></span><div><b></b><i></i></div></div>
+                <div class="skeleton-row"><span></span><div><b></b><i></i></div></div>
+                <div class="skeleton-row"><span></span><div><b></b><i></i></div></div>
+            </div>
+        `;
+    }
+
     loadChats();
     loadCallsHistory();
     loadNotifications();
@@ -491,9 +765,12 @@ function initApp() {
     history.replaceState({ tab: startTab, chatOpen: false }, '', initialHash);
     switchNavTab(startTab, true);
 
-    window.addEventListener('popstate', handleSystemBackNavigation);
+    if (!navigationListenersBound) {
+        navigationListenersBound = true;
+        window.addEventListener('popstate', handleSystemBackNavigation);
+        window.addEventListener('hashchange', handleProfileDeepLink);
+    }
     handleProfileDeepLink();
-    window.addEventListener('hashchange', handleProfileDeepLink);
 }
 
 function handleSystemBackNavigation(e) {
@@ -578,6 +855,33 @@ function initSocket() {
         const matchesGroup = Boolean(msg.group_id && activeGroup && msg.group_id === activeGroup.id);
         const matchesDm = Boolean(!msg.group_id && activeChatContact && (msg.sender_id === activeChatContact.id || msg.receiver_id === activeChatContact.id));
 
+        // Reconcile optimistic sender message in-place (instant feedback -> zero flicker)
+        if (msg.client_msg_id) {
+            const tempIdx = currentChatMessages.findIndex(m => m.id === msg.client_msg_id || m.client_msg_id === msg.client_msg_id);
+            if (tempIdx !== -1) {
+                currentChatMessages[tempIdx] = msg;
+                const row = document.querySelector(`[data-msg-id="${msg.client_msg_id}"]`);
+                if (row) {
+                    row.dataset.msgId = msg.id;
+                    const tick = row.querySelector('.read-tick');
+                    if (tick) {
+                        tick.className = 'read-tick';
+                        tick.innerHTML = '<i class="fa-solid fa-check"></i>';
+                    }
+                    const timeSpan = row.querySelector('.msg-time-label');
+                    if (timeSpan) {
+                        timeSpan.textContent = formatMessageTime(msg.created_at);
+                    }
+                    const bubble = row.querySelector('.message-bubble');
+                    if (bubble) {
+                        bubble.dataset.msgBoundId = msg.id;
+                    }
+                }
+                loadChats();
+                return;
+            }
+        }
+
         if (matchesGroup || matchesDm) {
             if (!currentChatMessages.some(m => m.id === msg.id)) {
                 currentChatMessages.push(msg);
@@ -588,11 +892,34 @@ function initSocket() {
                 socket.emit('mark_read', { other_id: activeChatContact.id, user_id: currentUser.id });
             }
         }
+
+        // Trigger device/app notification for incoming messages from others
+        if (msg.sender_id !== currentUser.id) {
+            const isViewingThisChat = (matchesGroup || matchesDm) && !document.hidden && document.hasFocus();
+            if (!isViewingThisChat) {
+                let preview = msg.text || 'New message';
+                if (msg.msg_type === 'image') preview = '📷 Sent a photo';
+                else if (msg.msg_type === 'video') preview = '🎬 Sent a video';
+                else if (msg.msg_type === 'audio') preview = '🎤 Sent a voice message';
+                const senderTitle = msg.sender_name || 'New Message on ChatPulse';
+                notifyDevice(senderTitle, preview, {
+                    kind: 'message',
+                    sender_id: msg.group_id ? null : msg.sender_id,
+                    group_id: msg.group_id || null,
+                    tag: `msg_${msg.group_id || msg.sender_id}`
+                });
+            }
+        }
         loadChats();
     });
 
     socket.on('message_error', (data) => {
         showToast(data.error || 'Cannot send message', true);
+        if (data && data.client_msg_id) {
+            currentChatMessages = currentChatMessages.filter(m => m.id !== data.client_msg_id);
+            const row = document.querySelector(`[data-msg-id="${data.client_msg_id}"]`);
+            if (row) row.remove();
+        }
     });
 
     socket.on('call_error', (data) => {
@@ -727,15 +1054,18 @@ function initSocket() {
         loadBlockedUsers();
     });
 
-    socket.on('new_connect_request', () => {
+    socket.on('new_connect_request', (sender) => {
         loadNotifications();
-        showToast('📩 You received a new message request!');
+        const senderName = sender?.name ? `${sender.name} wants to message you.` : 'You received a new message request!';
+        showToast(`📩 ${senderName}`);
+        notifyDevice('New Message Request', senderName, { kind: 'request' });
     });
 
     socket.on('new_notification', (notif) => {
         loadNotifications();
         if (notif && notif.title) {
             showToast(`🔔 ${notif.title}: ${notif.body}`);
+            notifyDevice(notif.title, notif.body, { kind: notif.type || 'info', ref_id: notif.ref_id });
         }
     });
 
@@ -800,7 +1130,21 @@ function closeThreeDotsMenu() {
     if (menu) menu.classList.add('hidden');
 }
 
-document.addEventListener('click', () => closeThreeDotsMenu());
+function toggleChatHeaderMenu(e) {
+    e.stopPropagation();
+    const menu = document.getElementById('chat-header-menu');
+    if (menu) menu.classList.toggle('hidden');
+}
+
+function closeChatHeaderMenu() {
+    const menu = document.getElementById('chat-header-menu');
+    if (menu) menu.classList.add('hidden');
+}
+
+document.addEventListener('click', () => {
+    closeThreeDotsMenu();
+    closeChatHeaderMenu();
+});
 
 function switchNavTab(tabName, fromHistory = false) {
     const prevTab = currentNavTab;
@@ -871,6 +1215,7 @@ async function loadChats() {
         const totalUnread = allChatsCache.reduce((sum, c) => sum + (c.unread_count || 0), 0);
         const unreadDot = document.getElementById('unread-chats-badge');
         if (unreadDot) unreadDot.classList.toggle('hidden', totalUnread === 0);
+        updateAppUnreadIndicators();
 
         renderChatsList();
     } catch (e) {
@@ -1030,6 +1375,7 @@ async function refreshActiveContactPermissions() {
 async function openChat(contact, fromHistory = false) {
     activeGroup = null;
     activeChatContact = contact;
+    exitMessageSelectMode();
     cancelReplyMessage();
     cancelEditingMessage();
 
@@ -1056,12 +1402,16 @@ async function openChat(contact, fromHistory = false) {
     statusEl.textContent = contact.is_online ? 'Online' : 'Offline';
     statusEl.className = contact.is_online ? 'online-status-text' : 'online-status-text offline';
 
-    await refreshActiveContactPermissions();
     updateChatPermissionsUI();
+    showMessagesLoadingSpinner();
 
     try {
-        const res = await fetch(`/api/chats/${contact.id}/messages`);
-        const data = await res.json();
+        const [, msgRes] = await Promise.all([
+            refreshActiveContactPermissions(),
+            fetch(`/api/chats/${contact.id}/messages`)
+        ]);
+        const data = await msgRes.json();
+        if (!activeChatContact || activeChatContact.id !== contact.id) return;
         currentChatMessages = data.messages || [];
         showReadTicksForChat = data.show_read_ticks !== false;
         renderMessagesStream();
@@ -1075,6 +1425,7 @@ async function openChat(contact, fromHistory = false) {
 async function openGroup(group, fromHistory = false) {
     activeChatContact = null;
     activeGroup = group;
+    exitMessageSelectMode();
     cancelReplyMessage();
     cancelEditingMessage();
 
@@ -1092,11 +1443,15 @@ async function openGroup(group, fromHistory = false) {
         history.pushState({ tab: currentNavTab, chatOpen: true, groupId: group.id }, '', `#group=${group.id}`);
     }
 
-    await refreshActiveGroupDetails();
+    showMessagesLoadingSpinner();
 
     try {
-        const res = await fetch(`/api/groups/${group.id}/messages`);
-        const data = await res.json();
+        const [, msgRes] = await Promise.all([
+            refreshActiveGroupDetails(),
+            fetch(`/api/groups/${group.id}/messages`)
+        ]);
+        const data = await msgRes.json();
+        if (!activeGroup || activeGroup.id !== group.id) return;
         currentChatMessages = data.messages || [];
         showReadTicksForChat = false;
         renderMessagesStream();
@@ -1105,6 +1460,17 @@ async function openGroup(group, fromHistory = false) {
     } catch (e) {
         console.error('Failed to load group messages:', e);
     }
+}
+
+function showMessagesLoadingSpinner() {
+    const stream = document.getElementById('messages-stream');
+    if (!stream) return;
+    stream.innerHTML = `
+        <div class="stream-loading-state">
+            <div class="pulse-ring-spinner"></div>
+            <span>Loading messages...</span>
+        </div>
+    `;
 }
 
 async function refreshActiveGroupDetails() {
@@ -1613,7 +1979,8 @@ function appendMessageToStream(msg) {
     }
 
     const row = document.createElement('div');
-    row.className = `message-bubble-row ${isMe ? 'sent' : 'received'}`;
+    const isSelected = isSelectMode && selectedMessageIds.has(msg.id);
+    row.className = `message-bubble-row ${isMe ? 'sent' : 'received'} ${isSelected ? 'msg-selected' : ''}`;
     row.dataset.msgId = msg.id;
 
     const isDeletedMsg = msg.is_unsent === 2 || msg.msg_type === 'deleted';
@@ -1634,6 +2001,8 @@ function appendMessageToStream(msg) {
     const downloadedSet = getDownloadedMediaSet();
     const needsDownload = !isMe && !isDeletedMsg && (msg.msg_type === 'image' || msg.msg_type === 'video') && !downloadedSet.has(msg.id);
     const sizeText = msg.file_size ? formatBytes(msg.file_size) : 'Media';
+    const cachedPreview = msg.localPreviewUrl || (msg.media_url ? localMediaPreviewMap[msg.media_url] : null);
+    const effectiveMediaSrc = cachedPreview || msg.media_url || '';
 
     let contentHtml = '';
     if (isDeletedMsg) {
@@ -1646,16 +2015,23 @@ function appendMessageToStream(msg) {
                 </button>
                 <span class="media-size-pill">${escapeHtml(sizeText)}</span>
             </div>
-        ` : '';
+        ` : (msg.is_uploading ? `
+            <div class="media-transfer-overlay" id="upload-overlay-${msg.id}">
+                ${buildRingSvg(msg.upload_pct || 0, true)}
+                <span class="media-size-pill">${formatBytes(msg.file_size || 0)} • ${Math.round(msg.upload_pct || 0)}%</span>
+            </div>
+        ` : '');
         contentHtml = `
             <div class="media-with-forward">
                 <div class="media-transfer-box">
-                    <img src="${msg.media_url}" class="msg-image ${needsDownload ? 'media-blur-preview' : ''}" alt="Image" onclick="viewFullImage('${msg.media_url}')">
+                    <img src="${effectiveMediaSrc}" class="msg-image ${(needsDownload || msg.is_uploading) ? 'media-blur-preview' : ''}" alt="Image" loading="eager" onclick="handleMessageImageClick(event, '${escapeAttr(msg.media_url || effectiveMediaSrc)}')" onerror="handleMediaImageError(this, '${escapeAttr(msg.media_url || '')}')">
                     ${downloadOverlay}
                 </div>
-                <button type="button" class="media-forward-btn" title="Forward photo" onclick="event.stopPropagation(); openForwardById('${msg.id}')">
-                    <i class="fa-solid fa-share"></i>
-                </button>
+                ${msg.is_uploading ? '' : `
+                    <button type="button" class="media-forward-btn" title="Forward photo" onclick="event.stopPropagation(); openForwardById('${msg.id}')">
+                        <i class="fa-solid fa-share"></i>
+                    </button>
+                `}
             </div>
         `;
         if (msg.text && msg.text !== 'Photo') {
@@ -1669,16 +2045,23 @@ function appendMessageToStream(msg) {
                 </button>
                 <span class="media-size-pill">${escapeHtml(sizeText)}</span>
             </div>
-        ` : '';
+        ` : (msg.is_uploading ? `
+            <div class="media-transfer-overlay" id="upload-overlay-${msg.id}">
+                ${buildRingSvg(msg.upload_pct || 0, true)}
+                <span class="media-size-pill">${formatBytes(msg.file_size || 0)} • ${Math.round(msg.upload_pct || 0)}%</span>
+            </div>
+        ` : '');
         contentHtml = `
             <div class="media-with-forward">
                 <div class="media-transfer-box">
-                    <video src="${msg.media_url}" class="msg-video ${needsDownload ? 'media-blur-preview' : ''}" ${needsDownload ? '' : 'controls'} playsinline preload="metadata"></video>
+                    <video src="${effectiveMediaSrc}" class="msg-video ${(needsDownload || msg.is_uploading) ? 'media-blur-preview' : ''}" ${(needsDownload || msg.is_uploading) ? '' : 'controls'} playsinline preload="metadata"></video>
                     ${downloadOverlay}
                 </div>
-                <button type="button" class="media-forward-btn" title="Forward video" onclick="event.stopPropagation(); openForwardById('${msg.id}')">
-                    <i class="fa-solid fa-share"></i>
-                </button>
+                ${msg.is_uploading ? '' : `
+                    <button type="button" class="media-forward-btn" title="Forward video" onclick="event.stopPropagation(); openForwardById('${msg.id}')">
+                        <i class="fa-solid fa-share"></i>
+                    </button>
+                `}
             </div>
         `;
         if (msg.text && msg.text !== 'Video') {
@@ -1687,7 +2070,7 @@ function appendMessageToStream(msg) {
     } else if (msg.msg_type === 'audio') {
         contentHtml = `
             <div class="msg-audio-player">
-                <button class="msg-audio-play-btn" onclick="playAudioMessage(this, '${msg.media_url}')">
+                <button class="msg-audio-play-btn" onclick="playAudioMessage(this, '${effectiveMediaSrc}')">
                     <i class="fa-solid fa-play"></i>
                 </button>
                 <div style="font-size: 13px;">Voice note (${msg.duration || 10}s)</div>
@@ -1705,7 +2088,14 @@ function appendMessageToStream(msg) {
         ? `<div class="group-msg-sender">${escapeHtml(msg.sender_name)}</div>`
         : '';
 
+    const tickIconHtml = msg.is_pending
+        ? `<span class="read-tick pending" title="Sending"><i class="fa-regular fa-clock"></i></span>`
+        : `<span class="read-tick ${showRead ? 'read' : ''}"><i class="fa-solid ${showRead ? 'fa-check-double' : 'fa-check'}"></i></span>`;
+
     row.innerHTML = `
+        <div class="msg-select-checkbox ${isSelectMode ? '' : 'hidden'}">
+            <i class="${isSelected ? 'fa-solid fa-square-check' : 'fa-regular fa-square'}"></i>
+        </div>
         <div class="swipe-reply-indicator"><i class="fa-solid fa-reply"></i></div>
         <div class="message-bubble">
             ${groupSenderTag}
@@ -1714,8 +2104,8 @@ function appendMessageToStream(msg) {
             ${contentHtml}
             <div class="msg-footer">
                 ${msg.is_edited && !isDeletedMsg ? `<span class="edited-tag">(edited)</span>` : ''}
-                <span>${formatMessageTime(msg.created_at)}</span>
-                ${!activeGroup && isMe ? `<span class="read-tick ${showRead ? 'read' : ''}"><i class="fa-solid ${showRead ? 'fa-check-double' : 'fa-check'}"></i></span>` : ''}
+                <span class="msg-time-label">${msg.is_pending ? 'Sending...' : formatMessageTime(msg.created_at)}</span>
+                ${!activeGroup && isMe ? tickIconHtml : ''}
             </div>
         </div>
         ${reactionsHtml}
@@ -1737,17 +2127,30 @@ function appendMessageToStream(msg) {
         }).catch(() => {});
     }
 
+    row.addEventListener('click', (e) => {
+        if (!isSelectMode) return;
+        e.preventDefault();
+        e.stopPropagation();
+        toggleMessageSelection(row.dataset.msgId, row);
+    });
+
     const bubble = row.querySelector('.message-bubble');
     if (bubble) {
         bubble.addEventListener('contextmenu', (e) => {
+            if (isSelectMode || msg.is_uploading) return;
             e.preventDefault();
             e.stopPropagation();
-            openMessageContextMenu(e.clientX, e.clientY, msg, isMe);
+            const liveMsg = currentChatMessages.find(m => m.id === row.dataset.msgId) || msg;
+            openMessageContextMenu(e.clientX, e.clientY, liveMsg, isMe);
         });
-        attachLongPress(bubble, (x, y) => openMessageContextMenu(x, y, msg, isMe));
+        attachLongPress(bubble, (x, y) => {
+            if (isSelectMode || msg.is_uploading) return;
+            const liveMsg = currentChatMessages.find(m => m.id === row.dataset.msgId) || msg;
+            openMessageContextMenu(x, y, liveMsg, isMe);
+        });
     }
 
-    if (!isDeletedMsg) {
+    if (!isDeletedMsg && !msg.is_uploading) {
         attachSwipeReplyHandlers(row, msg);
     }
 
@@ -1875,7 +2278,7 @@ function handleTypingEvent() {
     }, 1500);
 }
 
-// Send or Submit Edit Message
+// Send or Submit Edit Message (with instant optimistic rendering for sender)
 function sendTextMessage() {
     if (!activeChatContact && !activeGroup) return;
     if (activeChatContact && !canMessageOrCallActiveContact()) {
@@ -1901,7 +2304,10 @@ function sendTextMessage() {
         return;
     }
 
+    const clientMsgId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const nowIsoUtc = new Date().toISOString().slice(0, 19).replace('T', ' ');
     const payload = {
+        client_msg_id: clientMsgId,
         sender_id: currentUser.id,
         text: text,
         type: 'text'
@@ -1921,8 +2327,42 @@ function sendTextMessage() {
         payload.reply_to_type = replyingToMessage.msg_type;
     }
 
+    const optimisticMsg = {
+        id: clientMsgId,
+        client_msg_id: clientMsgId,
+        sender_id: currentUser.id,
+        receiver_id: activeGroup ? activeGroup.id : activeChatContact.id,
+        group_id: activeGroup ? activeGroup.id : null,
+        text: text,
+        msg_type: 'text',
+        reactions: '{}',
+        is_read: 0,
+        is_edited: 0,
+        is_unsent: 0,
+        is_forwarded: 0,
+        is_pending: true,
+        reply_to_id: payload.reply_to_id || null,
+        reply_to_text: payload.reply_to_text || null,
+        reply_to_sender: payload.reply_to_sender || null,
+        reply_to_type: payload.reply_to_type || null,
+        created_at: nowIsoUtc
+    };
+
     input.value = '';
     cancelReplyMessage();
+
+    // Remove empty-state placeholder if this is the first message
+    const stream = document.getElementById('messages-stream');
+    if (stream && currentChatMessages.length === 0) {
+        stream.innerHTML = '';
+    }
+    currentChatMessages.push(optimisticMsg);
+    appendMessageToStream(optimisticMsg);
+    scrollMessagesToBottom();
+
+    if (!socket || !socket.connected) {
+        socket?.connect();
+    }
     socket.emit('send_message', payload);
 }
 
@@ -1936,49 +2376,44 @@ function insertEmoji(emoji) {
     input.focus();
 }
 
-function appendTempUploadBubble(tempId, previewUrl, isVideo, totalBytes) {
-    const container = document.getElementById('messages-stream');
-    if (!container) return null;
-    const row = document.createElement('div');
-    row.className = 'message-bubble-row sent';
-    row.id = tempId;
-    row.innerHTML = `
-        <div class="message-bubble">
-            <div class="media-transfer-box">
-                ${isVideo
-                    ? `<video src="${previewUrl}" class="msg-video media-blur-preview" muted playsinline></video>`
-                    : `<img src="${previewUrl}" class="msg-image media-blur-preview" alt="Uploading">`
-                }
-                <div class="media-transfer-overlay">
-                    ${buildRingSvg(0, true)}
-                    <span class="media-size-pill">Sending • ${formatBytes(totalBytes)}</span>
-                </div>
-            </div>
-            <div class="msg-footer"><span>Sending...</span></div>
-        </div>
-    `;
-    container.appendChild(row);
-    scrollMessagesToBottom();
-    return row;
+function handleMessageImageClick(e, url) {
+    if (isSelectMode) return;
+    e.stopPropagation();
+    viewFullImage(url);
 }
 
-function updateTempUploadBubble(tempId, pct, totalBytes) {
-    const row = document.getElementById(tempId);
-    if (!row) return;
-    const circle = row.querySelector('.ring-fg');
-    const pctEl = row.querySelector('.media-progress-pct');
-    const sizeEl = row.querySelector('.media-size-pill');
+function handleMediaImageError(imgEl, remoteUrl) {
+    if (remoteUrl && imgEl.src !== remoteUrl && !imgEl.dataset.retriedRemote) {
+        imgEl.dataset.retriedRemote = '1';
+        imgEl.src = remoteUrl;
+    }
+}
+
+function updateTempUploadProgress(clientMsgId, pct, loadedBytes, totalBytes, labelOverride = null) {
+    const overlay = document.getElementById(`upload-overlay-${clientMsgId}`);
+    if (!overlay) return;
+    const circle = overlay.querySelector('.ring-fg');
+    const pctEl = overlay.querySelector('.media-progress-pct');
+    const sizeEl = overlay.querySelector('.media-size-pill');
     const r = 22;
     const c = 2 * Math.PI * r;
     if (circle) circle.setAttribute('stroke-dashoffset', String(c * (1 - pct / 100)));
     if (pctEl) pctEl.textContent = `${Math.round(pct)}%`;
-    if (sizeEl) sizeEl.textContent = `${formatBytes(totalBytes)} • ${Math.round(pct)}%`;
+    if (sizeEl) {
+        if (labelOverride) {
+            sizeEl.textContent = labelOverride;
+        } else if (loadedBytes > 0 && totalBytes > 0) {
+            sizeEl.textContent = `${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)} • ${Math.round(pct)}%`;
+        } else {
+            sizeEl.textContent = `${formatBytes(totalBytes)} • ${Math.round(pct)}%`;
+        }
+    }
 }
 
 async function handleFileUpload(e) {
-    const file = e.target.files[0];
+    const rawFile = e.target.files[0];
     e.target.value = '';
-    if (!file || (!activeChatContact && !activeGroup)) return;
+    if (!rawFile || (!activeChatContact && !activeGroup)) return;
     if (activeChatContact && !canMessageOrCallActiveContact()) {
         showToast('Cannot send media until request is accepted.', true);
         return;
@@ -1988,67 +2423,127 @@ async function handleFileUpload(e) {
         return;
     }
 
-    const isVideo = file.type && file.type.startsWith('video/');
-    const formData = new FormData();
-    formData.append('file', file);
+    const isVideo = Boolean((rawFile.type && rawFile.type.startsWith('video/')) || /\.(mp4|mov|webm|m4v|3gp|mkv)$/i.test(rawFile.name || ''));
+    const clientMsgId = `tmp_media_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const previewUrl = URL.createObjectURL(rawFile);
 
-    const tempId = `temp_upload_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const previewUrl = URL.createObjectURL(file);
-    appendTempUploadBubble(tempId, previewUrl, isVideo, file.size);
+    // Clear empty state if needed & immediately show uploading bubble with % + MB progress ring
+    const stream = document.getElementById('messages-stream');
+    if (stream && currentChatMessages.length === 0) {
+        stream.innerHTML = '';
+    }
+
+    const replySnapshot = replyingToMessage ? { ...replyingToMessage } : null;
+    if (replyingToMessage) cancelReplyMessage();
+
+    const optimisticUploadMsg = {
+        id: clientMsgId,
+        client_msg_id: clientMsgId,
+        sender_id: currentUser.id,
+        receiver_id: activeGroup ? activeGroup.id : activeChatContact.id,
+        group_id: activeGroup ? activeGroup.id : null,
+        text: isVideo ? 'Video' : 'Photo',
+        msg_type: isVideo ? 'video' : 'image',
+        media_url: '',
+        localPreviewUrl: previewUrl,
+        file_size: rawFile.size || 0,
+        is_uploading: true,
+        is_pending: true,
+        upload_pct: 5,
+        reactions: '{}',
+        created_at: new Date().toISOString().slice(0, 19).replace('T', ' ')
+    };
+    currentChatMessages.push(optimisticUploadMsg);
+    appendMessageToStream(optimisticUploadMsg);
+    scrollMessagesToBottom();
+
+    // Optimize oversized/mobile gallery images (e.g. HEIC / 12MP) before XHR upload
+    const uploadFile = isVideo ? rawFile : await prepareImageForUpload(rawFile, 1600, 0.85);
+    optimisticUploadMsg.file_size = uploadFile.size || rawFile.size || 0;
+    updateTempUploadProgress(clientMsgId, 8, 0, optimisticUploadMsg.file_size);
+
+    const formData = new FormData();
+    formData.append('file', uploadFile);
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/upload', true);
 
     xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable) {
-            const pct = Math.min(99, (ev.loaded / ev.total) * 100);
-            updateTempUploadBubble(tempId, pct, file.size);
+            const pct = Math.min(99, Math.max(8, (ev.loaded / ev.total) * 100));
+            const label = pct >= 99 ? `Saving ${formatBytes(ev.total)}...` : null;
+            updateTempUploadProgress(clientMsgId, pct, ev.loaded, ev.total, label);
         }
     };
 
     xhr.onload = () => {
-        const tempEl = document.getElementById(tempId);
-        if (tempEl) tempEl.remove();
-        URL.revokeObjectURL(previewUrl);
-
         try {
             const data = JSON.parse(xhr.responseText || '{}');
             if (xhr.status >= 200 && xhr.status < 300 && data.url) {
+                localMediaPreviewMap[data.url] = previewUrl;
+                optimisticUploadMsg.is_uploading = false;
+                optimisticUploadMsg.media_url = data.url;
+                optimisticUploadMsg.file_size = data.size || uploadFile.size;
+
+                // Smoothly reveal the sent photo/video right inside the existing bubble!
+                const row = document.querySelector(`[data-msg-id="${clientMsgId}"]`);
+                if (row) {
+                    const overlay = row.querySelector(`#upload-overlay-${clientMsgId}`);
+                    if (overlay) overlay.remove();
+                    const blurred = row.querySelector('.media-blur-preview');
+                    if (blurred) blurred.classList.remove('media-blur-preview');
+                    const imgEl = row.querySelector('.msg-image');
+                    if (imgEl) {
+                        imgEl.setAttribute('onclick', `handleMessageImageClick(event, '${escapeAttr(data.url)}')`);
+                    }
+                    const vidEl = row.querySelector('.msg-video');
+                    if (vidEl) {
+                        vidEl.setAttribute('controls', 'controls');
+                    }
+                }
+
                 const payload = {
+                    client_msg_id: clientMsgId,
                     sender_id: currentUser.id,
                     text: isVideo ? 'Video' : 'Photo',
                     type: isVideo ? 'video' : 'image',
                     media_url: data.url,
-                    file_size: data.size || file.size
+                    file_size: data.size || uploadFile.size
                 };
                 if (activeGroup) {
                     payload.group_id = activeGroup.id;
                 } else {
                     payload.receiver_id = activeChatContact.id;
                 }
-                if (replyingToMessage) {
-                    payload.reply_to_id = replyingToMessage.id;
-                    payload.reply_to_text = replyingToMessage.text;
-                    payload.reply_to_sender = replyingToMessage.sender_id === currentUser.id
+                if (replySnapshot) {
+                    payload.reply_to_id = replySnapshot.id;
+                    payload.reply_to_text = replySnapshot.text;
+                    payload.reply_to_sender = replySnapshot.sender_id === currentUser.id
                         ? 'You'
-                        : (replyingToMessage.sender_name || (activeChatContact ? activeChatContact.name : 'User'));
-                    payload.reply_to_type = replyingToMessage.msg_type;
-                    cancelReplyMessage();
+                        : (replySnapshot.sender_name || (activeChatContact ? activeChatContact.name : 'User'));
+                    payload.reply_to_type = replySnapshot.msg_type;
                 }
+                if (!socket || !socket.connected) socket?.connect();
                 socket.emit('send_message', payload);
             } else {
+                currentChatMessages = currentChatMessages.filter(m => m.id !== clientMsgId);
+                document.querySelector(`[data-msg-id="${clientMsgId}"]`)?.remove();
+                URL.revokeObjectURL(previewUrl);
                 showToast(data.error || 'Upload failed', true);
             }
         } catch (_) {
+            currentChatMessages = currentChatMessages.filter(m => m.id !== clientMsgId);
+            document.querySelector(`[data-msg-id="${clientMsgId}"]`)?.remove();
+            URL.revokeObjectURL(previewUrl);
             showToast('Upload failed', true);
         }
     };
 
     xhr.onerror = () => {
-        const tempEl = document.getElementById(tempId);
-        if (tempEl) tempEl.remove();
+        currentChatMessages = currentChatMessages.filter(m => m.id !== clientMsgId);
+        document.querySelector(`[data-msg-id="${clientMsgId}"]`)?.remove();
         URL.revokeObjectURL(previewUrl);
-        showToast('Failed to upload file', true);
+        showToast('Failed to upload file. Check your connection.', true);
     };
 
     xhr.send(formData);
@@ -2203,6 +2698,7 @@ function openForwardById(msgId) {
 }
 
 function openForwardModal(msgId, text, type, mediaUrl, fileSize = 0) {
+    messagesToForwardBulk = null;
     messageToForward = { msgId, text, type, mediaUrl, fileSize };
     document.getElementById('forward-preview-text').textContent = text || (type === 'video' ? 'Video' : 'Photo/Audio');
     document.getElementById('modal-forward').classList.remove('hidden');
@@ -2212,6 +2708,7 @@ function openForwardModal(msgId, text, type, mediaUrl, fileSize = 0) {
 function closeForwardModal() {
     document.getElementById('modal-forward').classList.add('hidden');
     messageToForward = null;
+    messagesToForwardBulk = null;
 }
 
 async function loadUsersToForward() {
@@ -2263,6 +2760,22 @@ async function loadUsersToForward() {
 }
 
 function executeForwardTo(targetId) {
+    if (messagesToForwardBulk && messagesToForwardBulk.length > 0) {
+        messagesToForwardBulk.forEach(m => {
+            socket.emit('forward_message', {
+                sender_id: currentUser.id,
+                target_ids: [targetId],
+                text: m.text,
+                type: m.msg_type,
+                media_url: m.media_url,
+                file_size: m.file_size || 0
+            });
+        });
+        closeForwardModal();
+        exitMessageSelectMode();
+        showToast('Forwarded selected messages! ↗️');
+        return;
+    }
     if (!messageToForward) return;
     socket.emit('forward_message', {
         sender_id: currentUser.id,
@@ -2355,6 +2868,12 @@ function openMessageContextMenu(x, y, msg, isMe) {
     const isDeletedMsg = msg.is_unsent === 2 || msg.msg_type === 'deleted';
     const items = [];
 
+    items.push({
+        label: 'Select',
+        icon: 'fa-regular fa-square-check',
+        action: () => enterMessageSelectMode(msg.id)
+    });
+
     if (!isDeletedMsg) {
         items.push({
             label: 'Reply',
@@ -2371,7 +2890,7 @@ function openMessageContextMenu(x, y, msg, isMe) {
         items.push({
             label: 'Forward',
             icon: 'fa-solid fa-share',
-            action: () => openForwardModal(msg.id, msg.text, msg.msg_type, msg.media_url)
+            action: () => openForwardModal(msg.id, msg.text, msg.msg_type, msg.media_url, msg.file_size || 0)
         });
         if (isMe && msg.msg_type === 'text') {
             items.push({
@@ -2381,12 +2900,6 @@ function openMessageContextMenu(x, y, msg, isMe) {
             });
         }
         if (isMe) {
-            items.push({
-                label: 'Unsend',
-                icon: 'fa-solid fa-rotate-left',
-                danger: true,
-                action: () => unsendCurrentMessage(msg.id)
-            });
             items.push({
                 label: 'Delete for Everyone',
                 icon: 'fa-solid fa-trash-can',
@@ -2404,6 +2917,170 @@ function openMessageContextMenu(x, y, msg, isMe) {
     });
 
     showFloatingContextMenu(x, y, items);
+}
+
+// ==============================================================
+// MULTI-SELECT MESSAGES (Select -> Copy / Forward / Delete)
+// ==============================================================
+function enterMessageSelectMode(initialMsgId = null) {
+    isSelectMode = true;
+    selectedMessageIds.clear();
+    if (initialMsgId) {
+        selectedMessageIds.add(initialMsgId);
+    }
+    const bar = document.getElementById('selection-action-bar');
+    if (bar) bar.classList.remove('hidden');
+    document.querySelectorAll('.message-bubble-row').forEach(row => {
+        const cb = row.querySelector('.msg-select-checkbox');
+        if (cb) cb.classList.remove('hidden');
+        const id = row.dataset.msgId;
+        const selected = selectedMessageIds.has(id);
+        row.classList.toggle('msg-selected', selected);
+        if (cb) cb.innerHTML = `<i class="${selected ? 'fa-solid fa-square-check' : 'fa-regular fa-square'}"></i>`;
+    });
+    updateSelectionBarCount();
+}
+
+function exitMessageSelectMode() {
+    isSelectMode = false;
+    selectedMessageIds.clear();
+    const bar = document.getElementById('selection-action-bar');
+    if (bar) bar.classList.add('hidden');
+    document.querySelectorAll('.message-bubble-row').forEach(row => {
+        row.classList.remove('msg-selected');
+        const cb = row.querySelector('.msg-select-checkbox');
+        if (cb) {
+            cb.classList.add('hidden');
+            cb.innerHTML = `<i class="fa-regular fa-square"></i>`;
+        }
+    });
+}
+
+function toggleMessageSelection(msgId, rowEl) {
+    if (!msgId) return;
+    if (selectedMessageIds.has(msgId)) {
+        selectedMessageIds.delete(msgId);
+    } else {
+        selectedMessageIds.add(msgId);
+    }
+    const selected = selectedMessageIds.has(msgId);
+    if (rowEl) {
+        rowEl.classList.toggle('msg-selected', selected);
+        const cb = rowEl.querySelector('.msg-select-checkbox');
+        if (cb) cb.innerHTML = `<i class="${selected ? 'fa-solid fa-square-check' : 'fa-regular fa-square'}"></i>`;
+    }
+    updateSelectionBarCount();
+}
+
+function updateSelectionBarCount() {
+    const label = document.getElementById('selection-count-label');
+    if (label) label.textContent = `${selectedMessageIds.size} selected`;
+}
+
+function getSelectedMessagesObjects() {
+    return currentChatMessages.filter(m => selectedMessageIds.has(m.id));
+}
+
+function copySelectedMessages() {
+    const selected = getSelectedMessagesObjects();
+    if (selected.length === 0) {
+        showToast('Select at least one message first', true);
+        return;
+    }
+    const lines = selected
+        .filter(m => m.is_unsent !== 2 && m.msg_type !== 'deleted')
+        .map(m => {
+            if (m.msg_type === 'text') return m.text;
+            if (m.msg_type === 'image') return m.text && m.text !== 'Photo' ? m.text : '📷 Photo';
+            if (m.msg_type === 'video') return m.text && m.text !== 'Video' ? m.text : '🎬 Video';
+            if (m.msg_type === 'audio') return '🎤 Voice note';
+            return m.text || '';
+        })
+        .filter(Boolean);
+
+    if (lines.length === 0) {
+        showToast('Nothing to copy from selected items', true);
+        return;
+    }
+    navigator.clipboard.writeText(lines.join('\n')).then(() => {
+        showToast(`Copied ${lines.length} message${lines.length > 1 ? 's' : ''}! 📋`);
+        exitMessageSelectMode();
+    }).catch(() => {
+        showToast('Could not copy to clipboard', true);
+    });
+}
+
+function forwardSelectedMessages() {
+    const selected = getSelectedMessagesObjects().filter(m => m.is_unsent !== 2 && m.msg_type !== 'deleted' && !m.is_uploading);
+    if (selected.length === 0) {
+        showToast('Select at least one message to forward', true);
+        return;
+    }
+    messageToForward = null;
+    messagesToForwardBulk = selected;
+    document.getElementById('forward-preview-text').textContent = selected.length === 1
+        ? (selected[0].text || 'Media message')
+        : `${selected.length} selected messages`;
+    document.getElementById('modal-forward').classList.remove('hidden');
+    loadUsersToForward();
+}
+
+function deleteSelectedMessagesPrompt() {
+    const selected = getSelectedMessagesObjects();
+    if (selected.length === 0) {
+        showToast('Select at least one message to delete', true);
+        return;
+    }
+    const allMine = selected.every(m => m.sender_id === currentUser.id && m.is_unsent !== 2);
+    const desc = document.getElementById('select-delete-desc');
+    if (desc) desc.textContent = `Delete ${selected.length} selected message${selected.length > 1 ? 's' : ''}?`;
+    const btnEveryone = document.getElementById('btn-bulk-delete-everyone');
+    if (btnEveryone) btnEveryone.classList.toggle('hidden', !allMine);
+    document.getElementById('modal-select-delete').classList.remove('hidden');
+}
+
+function closeSelectDeleteModal() {
+    document.getElementById('modal-select-delete').classList.add('hidden');
+}
+
+async function executeBulkDelete(mode) {
+    const ids = Array.from(selectedMessageIds);
+    closeSelectDeleteModal();
+    if (ids.length === 0) return;
+
+    showActionLoader('Deleting selected messages...');
+    try {
+        const res = await fetch('/api/messages/bulk-delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message_ids: ids, mode })
+        });
+        const data = await res.json();
+        if (res.ok) {
+            if (mode === 'me') {
+                currentChatMessages = currentChatMessages.filter(m => !selectedMessageIds.has(m.id));
+            } else {
+                currentChatMessages.forEach(m => {
+                    if (selectedMessageIds.has(m.id) && m.sender_id === currentUser.id) {
+                        m.is_unsent = 2;
+                        m.msg_type = 'deleted';
+                        m.text = 'This message was deleted';
+                        m.media_url = null;
+                    }
+                });
+            }
+            exitMessageSelectMode();
+            renderMessagesStream();
+            loadChats();
+            showToast(mode === 'everyone' ? 'Deleted for everyone' : 'Deleted for you');
+        } else {
+            showToast(data.error || 'Failed to delete messages', true);
+        }
+    } catch (_) {
+        showToast('Error deleting messages', true);
+    } finally {
+        hideActionLoader();
+    }
 }
 
 function openChatContextMenu(x, y, chat) {
@@ -2952,8 +3629,10 @@ async function loadNotifications() {
         const requests = data.requests || [];
         const notifications = data.notifications || [];
         const unreadCount = data.unread_count || 0;
+        unreadNotificationsCount = unreadCount;
 
         if (badge) badge.classList.toggle('hidden', unreadCount === 0);
+        updateAppUnreadIndicators();
         if (!container) return;
 
         if (requests.length === 0 && notifications.length === 0) {
@@ -3188,6 +3867,7 @@ async function handleSaveProfile(e) {
     const about = document.getElementById('edit-about').value.trim();
     const isPrivate = document.getElementById('edit-is-private').checked;
 
+    showActionLoader('Saving profile...');
     try {
         const res = await fetch('/api/profile/update', {
             method: 'POST',
@@ -3207,10 +3887,12 @@ async function handleSaveProfile(e) {
             closeEditProfileModal();
             showToast('Profile updated!');
         } else {
-            showToast(data.error || 'Failed to update profile');
+            showToast(data.error || 'Failed to update profile', true);
         }
     } catch (err) {
-        showToast('Error saving profile');
+        showToast('Error saving profile', true);
+    } finally {
+        hideActionLoader();
     }
 }
 
@@ -3291,19 +3973,40 @@ function clearAppCache() {
 }
 
 async function handleLogout() {
-    if (confirm('Are you sure you want to log out?')) {
-        await fetch('/api/auth/logout', { method: 'POST' });
-        currentUser = null;
-        if (socket) socket.disconnect();
-        window.location.reload();
+    if (!confirm('Are you sure you want to log out?')) return;
+    showActionLoader('Logging out...');
+    if (socket) {
+        try { socket.disconnect(); } catch (_) {}
+        socket = null;
     }
+    try {
+        await fetch('/api/auth/logout', { method: 'POST', keepalive: true });
+    } catch (_) {}
+    currentUser = null;
+    activeChatContact = null;
+    activeGroup = null;
+    allChatsCache = [];
+    currentChatMessages = [];
+    document.title = 'ChatPulse • Realtime Chats, Calls & Video';
+    document.getElementById('app-shell')?.classList.add('hidden');
+    history.replaceState(null, '', '/');
+    clearOtpErrorAndInputs(true);
+    showAuthView('email');
+    hideActionLoader();
+    showToast('Logged out successfully');
 }
 
 async function handleDeleteAccount() {
-    if (confirm('Delete your account permanently? All messages and call history will be lost.')) {
-        await fetch('/api/profile/delete', { method: 'POST' });
-        window.location.reload();
+    if (!confirm('Delete your account permanently? All messages and call history will be lost.')) return;
+    showActionLoader('Deleting your account...');
+    if (socket) {
+        try { socket.disconnect(); } catch (_) {}
+        socket = null;
     }
+    try {
+        await fetch('/api/profile/delete', { method: 'POST' });
+    } catch (_) {}
+    window.location.replace('/');
 }
 
 // ==============================================================
@@ -3334,6 +4037,12 @@ async function searchUsersForChat(q) {
         return;
     }
 
+    container.innerHTML = `
+        <div class="stream-loading-state">
+            <div class="pulse-ring-spinner"></div>
+            <span>Searching users...</span>
+        </div>
+    `;
     try {
         const res = await fetch(`/api/users/search?q=${encodeURIComponent(q)}`);
         const data = await res.json();
@@ -3393,6 +4102,12 @@ async function searchNewUsersPage(q) {
         return;
     }
 
+    container.innerHTML = `
+        <div class="stream-loading-state">
+            <div class="pulse-ring-spinner"></div>
+            <span>Searching users...</span>
+        </div>
+    `;
     try {
         const res = await fetch(`/api/users/search?q=${encodeURIComponent(q)}`);
         const data = await res.json();
@@ -3449,7 +4164,25 @@ function closeModalOnBackdrop(e, modalId) {
 
 // Helpers
 function viewFullImage(url) {
-    window.open(url, '_blank');
+    if (!url) return;
+    const modal = document.getElementById('modal-image-viewer');
+    const img = document.getElementById('image-viewer-img');
+    const dl = document.getElementById('image-viewer-download');
+    if (modal && img) {
+        img.src = url;
+        if (dl) dl.href = url;
+        modal.classList.remove('hidden');
+    } else {
+        window.open(url, '_blank');
+    }
+}
+
+function closeImageViewer(e) {
+    if (e && e.target && e.target.tagName === 'IMG') return;
+    const modal = document.getElementById('modal-image-viewer');
+    if (modal) modal.classList.add('hidden');
+    const img = document.getElementById('image-viewer-img');
+    if (img) img.src = '';
 }
 
 function viewContactInfo() {
