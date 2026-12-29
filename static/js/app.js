@@ -328,7 +328,67 @@ function showToast(message, isError = false) {
 // ==============================================================
 // APP INITIALIZATION
 // ==============================================================
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB max for long videos
+const CHUNK_UPLOAD_THRESHOLD = 15 * 1024 * 1024; // Switch to 5 MB chunked streaming above 15 MB
+
+function applySavedPreferences() {
+    const savedTheme = localStorage.getItem('chatpulse_theme');
+    if (savedTheme === 'light' || savedTheme === 'dark') {
+        document.documentElement.setAttribute('data-theme', savedTheme);
+        const icon = document.getElementById('theme-icon');
+        if (icon) icon.className = savedTheme === 'dark' ? 'fa-solid fa-moon' : 'fa-solid fa-sun';
+        const themeLabel = document.getElementById('settings-theme-label');
+        if (themeLabel) themeLabel.textContent = savedTheme === 'dark' ? 'Dark' : 'Light';
+    }
+    const savedAccent = localStorage.getItem('chatpulse_accent');
+    if (savedAccent) {
+        document.documentElement.setAttribute('data-accent', savedAccent);
+        document.querySelectorAll('.color-dot').forEach(d => {
+            d.classList.toggle('active', d.classList.contains(`color-${savedAccent}`));
+        });
+    }
+    const savedFont = localStorage.getItem('chatpulse_font_size') || 'md';
+    document.documentElement.setAttribute('data-msg-size', savedFont);
+    const fontSel = document.getElementById('setting-font-size');
+    if (fontSel) fontSel.value = savedFont;
+
+    const enterSendEl = document.getElementById('setting-enter-send');
+    if (enterSendEl) enterSendEl.checked = isEnterToSendEnabled();
+
+    const autoDlEl = document.getElementById('setting-auto-download');
+    if (autoDlEl) autoDlEl.checked = isAutoDownloadEnabled();
+
+    const soundEl = document.getElementById('setting-sound');
+    if (soundEl) soundEl.checked = isSoundEnabled();
+}
+
+function isEnterToSendEnabled() {
+    const saved = localStorage.getItem('chatpulse_enter_send');
+    return saved === null ? true : saved === 'true';
+}
+
+function saveEnterSendPreference(enabled) {
+    localStorage.setItem('chatpulse_enter_send', String(Boolean(enabled)));
+    showToast(enabled ? 'Enter key sends messages' : 'Enter key inserts new line');
+}
+
+function isAutoDownloadEnabled() {
+    return localStorage.getItem('chatpulse_auto_download') === 'true';
+}
+
+function saveAutoDownloadPreference(enabled) {
+    localStorage.setItem('chatpulse_auto_download', String(Boolean(enabled)));
+    showToast(enabled ? 'Auto-download enabled for photos' : 'Tap-to-download enabled for media');
+}
+
+function setMessageFontSize(size) {
+    localStorage.setItem('chatpulse_font_size', size);
+    document.documentElement.setAttribute('data-msg-size', size);
+    showToast(`Message text size set to ${size.toUpperCase()}`);
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
+    applySavedPreferences();
     setupOtpDigitInputs();
     setupAvatarPresets();
     registerServiceWorkerAndSyncNotifUI();
@@ -838,6 +898,9 @@ function updateProfileView() {
     const readReceiptsToggle = document.getElementById('setting-read-receipts');
     if (readReceiptsToggle) readReceiptsToggle.checked = currentUser.read_receipts !== 0;
 
+    const showOnlineToggle = document.getElementById('setting-show-online');
+    if (showOnlineToggle) showOnlineToggle.checked = currentUser.show_online !== 0;
+
     document.querySelectorAll('.presence-btn').forEach(btn => {
         btn.classList.toggle('active', btn.dataset.status === currentUser.status);
     });
@@ -1047,10 +1110,20 @@ function initSocket() {
     });
 
     socket.on('user_block_updated', (data) => {
+        if (typeof webrtc !== 'undefined' && webrtc.currentCall &&
+            (webrtc.currentCall.targetId === data.blocked_id || webrtc.currentCall.targetId === data.blocker_id) &&
+            data.is_blocked) {
+            showToast('Call ended because this user is blocked.', true);
+            webrtc.cleanup();
+        }
         if (activeChatContact && (activeChatContact.id === data.blocked_id || activeChatContact.id === data.blocker_id)) {
             refreshActiveContactPermissions();
         }
+        if (viewedProfileUser && (viewedProfileUser.id === data.blocked_id || viewedProfileUser.id === data.blocker_id)) {
+            openUserProfileModal(viewedProfileUser.id);
+        }
         loadChats();
+        loadCallsHistory();
         loadBlockedUsers();
     });
 
@@ -1191,6 +1264,7 @@ function toggleTheme() {
     const currentTheme = html.getAttribute('data-theme');
     const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
     html.setAttribute('data-theme', newTheme);
+    localStorage.setItem('chatpulse_theme', newTheme);
     const icon = document.getElementById('theme-icon');
     if (icon) icon.className = newTheme === 'dark' ? 'fa-solid fa-moon' : 'fa-solid fa-sun';
     const themeLabel = document.getElementById('settings-theme-label');
@@ -1199,8 +1273,9 @@ function toggleTheme() {
 
 function setThemeAccent(accent, el) {
     document.documentElement.setAttribute('data-accent', accent);
+    localStorage.setItem('chatpulse_accent', accent);
     document.querySelectorAll('.color-dot').forEach(d => d.classList.remove('active'));
-    el.classList.add('active');
+    if (el) el.classList.add('active');
 }
 
 // ==============================================================
@@ -1431,6 +1506,7 @@ async function openGroup(group, fromHistory = false) {
 
     document.getElementById('private-account-banner')?.classList.add('hidden');
     document.getElementById('blocked-account-banner')?.classList.add('hidden');
+    document.getElementById('btn-chat-menu-block')?.classList.add('hidden');
     document.getElementById('btn-header-audio-call')?.classList.add('hidden');
     document.getElementById('btn-header-video-call')?.classList.add('hidden');
 
@@ -1779,6 +1855,22 @@ function updateChatPermissionsUI() {
         btnVideo.disabled = !allowed;
         btnVideo.style.opacity = allowed ? '1' : '0.4';
     }
+
+    const blockMenuBtn = document.getElementById('btn-chat-menu-block');
+    const blockMenuLabel = document.getElementById('chat-menu-block-label');
+    if (blockMenuBtn && blockMenuLabel) {
+        blockMenuBtn.classList.remove('hidden');
+        blockMenuLabel.textContent = activeChatContact.is_blocked_by_me ? 'Unblock User' : 'Block User';
+    }
+}
+
+async function toggleBlockActiveChatUser() {
+    if (!activeChatContact) return;
+    if (activeChatContact.is_blocked_by_me) {
+        await unblockUser(activeChatContact.id);
+    } else {
+        await blockUser(activeChatContact.id, activeChatContact.name);
+    }
 }
 
 async function unblockActiveChatUser() {
@@ -1999,7 +2091,7 @@ function appendMessageToStream(msg) {
     }
 
     const downloadedSet = getDownloadedMediaSet();
-    const needsDownload = !isMe && !isDeletedMsg && (msg.msg_type === 'image' || msg.msg_type === 'video') && !downloadedSet.has(msg.id);
+    const needsDownload = !isMe && !isDeletedMsg && !isAutoDownloadEnabled() && (msg.msg_type === 'image' || msg.msg_type === 'video') && !downloadedSet.has(msg.id);
     const sizeText = msg.file_size ? formatBytes(msg.file_size) : 'Media';
     const cachedPreview = msg.localPreviewUrl || (msg.media_url ? localMediaPreviewMap[msg.media_url] : null);
     const effectiveMediaSrc = cachedPreview || msg.media_url || '';
@@ -2259,7 +2351,7 @@ function scrollMessagesToBottom() {
 }
 
 function handleInputKey(e) {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && isEnterToSendEnabled()) {
         e.preventDefault();
         sendTextMessage();
     }
@@ -2410,6 +2502,91 @@ function updateTempUploadProgress(clientMsgId, pct, loadedBytes, totalBytes, lab
     }
 }
 
+function uploadChunkXhr(uploadId, chunkIndex, chunkBlob, onChunkProgress) {
+    return new Promise((resolve, reject) => {
+        const fd = new FormData();
+        fd.append('upload_id', uploadId);
+        fd.append('chunk_index', String(chunkIndex));
+        fd.append('chunk', chunkBlob, `chunk_${chunkIndex}.part`);
+
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/upload/chunk', true);
+        xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && onChunkProgress) {
+                onChunkProgress(ev.loaded);
+            }
+        };
+        xhr.onload = () => {
+            try {
+                const data = JSON.parse(xhr.responseText || '{}');
+                if (xhr.status >= 200 && xhr.status < 300 && data.success) {
+                    resolve(data);
+                } else {
+                    reject(new Error(data.error || 'Chunk upload failed'));
+                }
+            } catch (_) {
+                reject(new Error('Chunk upload failed'));
+            }
+        };
+        xhr.onerror = () => reject(new Error('Network error while uploading video chunk'));
+        xhr.send(fd);
+    });
+}
+
+function finalizeUploadedMediaBubble(clientMsgId, optimisticUploadMsg, data, uploadFile, previewUrl, isVideo, replySnapshot) {
+    localMediaPreviewMap[data.url] = previewUrl;
+    optimisticUploadMsg.is_uploading = false;
+    optimisticUploadMsg.media_url = data.url;
+    optimisticUploadMsg.file_size = data.size || uploadFile.size;
+
+    const row = document.querySelector(`[data-msg-id="${clientMsgId}"]`);
+    if (row) {
+        const overlay = row.querySelector(`#upload-overlay-${clientMsgId}`);
+        if (overlay) overlay.remove();
+        const blurred = row.querySelector('.media-blur-preview');
+        if (blurred) blurred.classList.remove('media-blur-preview');
+        const imgEl = row.querySelector('.msg-image');
+        if (imgEl) {
+            imgEl.setAttribute('onclick', `handleMessageImageClick(event, '${escapeAttr(data.url)}')`);
+        }
+        const vidEl = row.querySelector('.msg-video');
+        if (vidEl) {
+            vidEl.setAttribute('controls', 'controls');
+        }
+    }
+
+    const payload = {
+        client_msg_id: clientMsgId,
+        sender_id: currentUser.id,
+        text: isVideo ? 'Video' : 'Photo',
+        type: isVideo ? 'video' : 'image',
+        media_url: data.url,
+        file_size: data.size || uploadFile.size
+    };
+    if (activeGroup) {
+        payload.group_id = activeGroup.id;
+    } else if (activeChatContact) {
+        payload.receiver_id = activeChatContact.id;
+    }
+    if (replySnapshot) {
+        payload.reply_to_id = replySnapshot.id;
+        payload.reply_to_text = replySnapshot.text;
+        payload.reply_to_sender = replySnapshot.sender_id === currentUser.id
+            ? 'You'
+            : (replySnapshot.sender_name || (activeChatContact ? activeChatContact.name : 'User'));
+        payload.reply_to_type = replySnapshot.msg_type;
+    }
+    if (!socket || !socket.connected) socket?.connect();
+    socket.emit('send_message', payload);
+}
+
+function abortOptimisticUpload(clientMsgId, previewUrl, errorMsg) {
+    currentChatMessages = currentChatMessages.filter(m => m.id !== clientMsgId);
+    document.querySelector(`[data-msg-id="${clientMsgId}"]`)?.remove();
+    URL.revokeObjectURL(previewUrl);
+    showToast(errorMsg || 'Failed to upload file', true);
+}
+
 async function handleFileUpload(e) {
     const rawFile = e.target.files[0];
     e.target.value = '';
@@ -2423,11 +2600,15 @@ async function handleFileUpload(e) {
         return;
     }
 
-    const isVideo = Boolean((rawFile.type && rawFile.type.startsWith('video/')) || /\.(mp4|mov|webm|m4v|3gp|mkv)$/i.test(rawFile.name || ''));
+    if (rawFile.size > MAX_UPLOAD_BYTES) {
+        showToast(`File is too large (${formatBytes(rawFile.size)}). Maximum allowed size is 5 GB.`, true);
+        return;
+    }
+
+    const isVideo = Boolean((rawFile.type && rawFile.type.startsWith('video/')) || /\.(mp4|mov|webm|m4v|3gp|mkv|avi)$/i.test(rawFile.name || ''));
     const clientMsgId = `tmp_media_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const previewUrl = URL.createObjectURL(rawFile);
 
-    // Clear empty state if needed & immediately show uploading bubble with % + MB progress ring
     const stream = document.getElementById('messages-stream');
     if (stream && currentChatMessages.length === 0) {
         stream.innerHTML = '';
@@ -2449,7 +2630,7 @@ async function handleFileUpload(e) {
         file_size: rawFile.size || 0,
         is_uploading: true,
         is_pending: true,
-        upload_pct: 5,
+        upload_pct: 2,
         reactions: '{}',
         created_at: new Date().toISOString().slice(0, 19).replace('T', ' ')
     };
@@ -2457,11 +2638,68 @@ async function handleFileUpload(e) {
     appendMessageToStream(optimisticUploadMsg);
     scrollMessagesToBottom();
 
-    // Optimize oversized/mobile gallery images (e.g. HEIC / 12MP) before XHR upload
     const uploadFile = isVideo ? rawFile : await prepareImageForUpload(rawFile, 1600, 0.85);
     optimisticUploadMsg.file_size = uploadFile.size || rawFile.size || 0;
-    updateTempUploadProgress(clientMsgId, 8, 0, optimisticUploadMsg.file_size);
+    updateTempUploadProgress(clientMsgId, 4, 0, optimisticUploadMsg.file_size);
 
+    // Use 5 MB chunked streaming upload for long videos / files > 15 MB (supports up to 5 GB!)
+    if (uploadFile.size > CHUNK_UPLOAD_THRESHOLD) {
+        try {
+            const initRes = await fetch('/api/upload/init', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    filename: uploadFile.name || 'video.mp4',
+                    size: uploadFile.size,
+                    content_type: uploadFile.type || 'video/mp4'
+                })
+            });
+            const initData = await initRes.json();
+            if (!initRes.ok || !initData.upload_id) {
+                abortOptimisticUpload(clientMsgId, previewUrl, initData.error || 'Could not start video upload');
+                return;
+            }
+
+            const uploadId = initData.upload_id;
+            const chunkSize = initData.chunk_size || (5 * 1024 * 1024);
+            const totalSize = uploadFile.size;
+            const totalChunks = Math.ceil(totalSize / chunkSize);
+            let uploadedBase = 0;
+
+            for (let idx = 0; idx < totalChunks; idx++) {
+                const start = idx * chunkSize;
+                const end = Math.min(start + chunkSize, totalSize);
+                const slice = uploadFile.slice(start, end);
+
+                await uploadChunkXhr(uploadId, idx, slice, (chunkLoaded) => {
+                    const totalLoaded = Math.min(totalSize, uploadedBase + chunkLoaded);
+                    const pct = Math.min(98, Math.max(4, (totalLoaded / totalSize) * 100));
+                    updateTempUploadProgress(clientMsgId, pct, totalLoaded, totalSize);
+                });
+                uploadedBase = end;
+                const pct = Math.min(99, (uploadedBase / totalSize) * 100);
+                updateTempUploadProgress(clientMsgId, pct, uploadedBase, totalSize);
+            }
+
+            updateTempUploadProgress(clientMsgId, 99, totalSize, totalSize, `Finalizing ${formatBytes(totalSize)}...`);
+            const doneRes = await fetch('/api/upload/complete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ upload_id: uploadId })
+            });
+            const doneData = await doneRes.json();
+            if (!doneRes.ok || !doneData.url) {
+                abortOptimisticUpload(clientMsgId, previewUrl, doneData.error || 'Could not finalize video');
+                return;
+            }
+            finalizeUploadedMediaBubble(clientMsgId, optimisticUploadMsg, doneData, uploadFile, previewUrl, isVideo, replySnapshot);
+        } catch (err) {
+            abortOptimisticUpload(clientMsgId, previewUrl, err?.message || 'Chunked video upload failed');
+        }
+        return;
+    }
+
+    // Standard single-request upload for photos and short clips <= 15 MB
     const formData = new FormData();
     formData.append('file', uploadFile);
 
@@ -2480,70 +2718,17 @@ async function handleFileUpload(e) {
         try {
             const data = JSON.parse(xhr.responseText || '{}');
             if (xhr.status >= 200 && xhr.status < 300 && data.url) {
-                localMediaPreviewMap[data.url] = previewUrl;
-                optimisticUploadMsg.is_uploading = false;
-                optimisticUploadMsg.media_url = data.url;
-                optimisticUploadMsg.file_size = data.size || uploadFile.size;
-
-                // Smoothly reveal the sent photo/video right inside the existing bubble!
-                const row = document.querySelector(`[data-msg-id="${clientMsgId}"]`);
-                if (row) {
-                    const overlay = row.querySelector(`#upload-overlay-${clientMsgId}`);
-                    if (overlay) overlay.remove();
-                    const blurred = row.querySelector('.media-blur-preview');
-                    if (blurred) blurred.classList.remove('media-blur-preview');
-                    const imgEl = row.querySelector('.msg-image');
-                    if (imgEl) {
-                        imgEl.setAttribute('onclick', `handleMessageImageClick(event, '${escapeAttr(data.url)}')`);
-                    }
-                    const vidEl = row.querySelector('.msg-video');
-                    if (vidEl) {
-                        vidEl.setAttribute('controls', 'controls');
-                    }
-                }
-
-                const payload = {
-                    client_msg_id: clientMsgId,
-                    sender_id: currentUser.id,
-                    text: isVideo ? 'Video' : 'Photo',
-                    type: isVideo ? 'video' : 'image',
-                    media_url: data.url,
-                    file_size: data.size || uploadFile.size
-                };
-                if (activeGroup) {
-                    payload.group_id = activeGroup.id;
-                } else {
-                    payload.receiver_id = activeChatContact.id;
-                }
-                if (replySnapshot) {
-                    payload.reply_to_id = replySnapshot.id;
-                    payload.reply_to_text = replySnapshot.text;
-                    payload.reply_to_sender = replySnapshot.sender_id === currentUser.id
-                        ? 'You'
-                        : (replySnapshot.sender_name || (activeChatContact ? activeChatContact.name : 'User'));
-                    payload.reply_to_type = replySnapshot.msg_type;
-                }
-                if (!socket || !socket.connected) socket?.connect();
-                socket.emit('send_message', payload);
+                finalizeUploadedMediaBubble(clientMsgId, optimisticUploadMsg, data, uploadFile, previewUrl, isVideo, replySnapshot);
             } else {
-                currentChatMessages = currentChatMessages.filter(m => m.id !== clientMsgId);
-                document.querySelector(`[data-msg-id="${clientMsgId}"]`)?.remove();
-                URL.revokeObjectURL(previewUrl);
-                showToast(data.error || 'Upload failed', true);
+                abortOptimisticUpload(clientMsgId, previewUrl, data.error || 'Upload failed');
             }
         } catch (_) {
-            currentChatMessages = currentChatMessages.filter(m => m.id !== clientMsgId);
-            document.querySelector(`[data-msg-id="${clientMsgId}"]`)?.remove();
-            URL.revokeObjectURL(previewUrl);
-            showToast('Upload failed', true);
+            abortOptimisticUpload(clientMsgId, previewUrl, 'Upload failed');
         }
     };
 
     xhr.onerror = () => {
-        currentChatMessages = currentChatMessages.filter(m => m.id !== clientMsgId);
-        document.querySelector(`[data-msg-id="${clientMsgId}"]`)?.remove();
-        URL.revokeObjectURL(previewUrl);
-        showToast('Failed to upload file. Check your connection.', true);
+        abortOptimisticUpload(clientMsgId, previewUrl, 'Failed to upload file. Check your connection.');
     };
 
     xhr.send(formData);
@@ -3655,19 +3840,26 @@ async function loadNotifications() {
 
             requests.forEach(r => {
                 const item = document.createElement('div');
-                item.className = 'request-item';
+                item.className = 'request-item notif-clickable';
+                item.onclick = () => openUserProfileModal(r.sender_id);
+                item.oncontextmenu = (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openRequestContextMenu(e.clientX, e.clientY, r);
+                };
+                attachLongPress(item, (x, y) => openRequestContextMenu(x, y, r));
                 item.innerHTML = `
-                    <div style="cursor:pointer;" onclick="openUserProfileModal('${r.sender_id}')">
+                    <div>
                         ${renderAvatarHtml(r.avatar, 'avatar-medium')}
                     </div>
                     <div class="request-item-info">
                         <div style="font-weight:600; font-size:14.5px;">${escapeHtml(r.name)}</div>
                         <div style="font-size:12px; color:var(--primary);">@${escapeHtml(r.username || 'user')}</div>
-                        <div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">Wants to start a conversation with you</div>
+                        <div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">Wants to start a conversation with you • Tap to view profile</div>
                     </div>
                     <div class="request-actions">
-                        <button class="btn btn-primary btn-sm" onclick="respondConnectRequest('${r.sender_id}', 'accept')"><i class="fa-solid fa-check"></i> Accept</button>
-                        <button class="btn btn-secondary btn-sm" onclick="respondConnectRequest('${r.sender_id}', 'decline')"><i class="fa-solid fa-xmark"></i></button>
+                        <button class="btn btn-primary btn-sm" onclick="event.stopPropagation(); respondConnectRequest('${r.sender_id}', 'accept')"><i class="fa-solid fa-check"></i> Accept</button>
+                        <button class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); respondConnectRequest('${r.sender_id}', 'decline')"><i class="fa-solid fa-xmark"></i></button>
                     </div>
                 `;
                 container.appendChild(item);
@@ -3681,17 +3873,35 @@ async function loadNotifications() {
             container.appendChild(actTitle);
 
             notifications.forEach(n => {
+                const targetProfileId = n.actor_id || ((n.type === 'request' || n.type === 'request_accepted') ? n.ref_id : null);
                 const item = document.createElement('div');
-                item.className = `request-item ${n.is_read ? '' : 'unread-notif-item'}`;
+                item.className = `request-item ${targetProfileId ? 'notif-clickable' : ''} ${n.is_read ? '' : 'unread-notif-item'}`;
                 const icon = n.type === 'group_added' ? 'fa-users' : (n.type === 'request_accepted' ? 'fa-user-check' : 'fa-bell');
+
+                item.onclick = () => {
+                    if (targetProfileId) {
+                        openUserProfileModal(targetProfileId);
+                    }
+                };
+                item.oncontextmenu = (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openNotificationContextMenu(e.clientX, e.clientY, n, targetProfileId);
+                };
+                attachLongPress(item, (x, y) => openNotificationContextMenu(x, y, n, targetProfileId));
+
+                const avatarHtml = n.actor_avatar
+                    ? renderAvatarHtml(n.actor_avatar, 'avatar-small')
+                    : `<div class="avatar-circle avatar-small" style="background: rgba(13,148,136,0.15); color: var(--primary);"><i class="fa-solid ${icon}"></i></div>`;
+
                 item.innerHTML = `
-                    <div class="avatar-circle avatar-small" style="background: rgba(13,148,136,0.15); color: var(--primary);">
-                        <i class="fa-solid ${icon}"></i>
-                    </div>
+                    ${avatarHtml}
                     <div class="request-item-info">
                         <div style="font-weight:600; font-size:13.5px;">${escapeHtml(n.title)}</div>
                         <div style="font-size:12.5px; color:var(--text-secondary); margin-top:2px;">${escapeHtml(n.body)}</div>
-                        <div style="font-size:11px; color:var(--text-muted); margin-top:3px;">${formatMessageTime(n.created_at)}</div>
+                        <div style="font-size:11px; color:var(--text-muted); margin-top:3px;">
+                            ${formatMessageTime(n.created_at)}${targetProfileId ? ' • Tap to view profile' : ''}
+                        </div>
                     </div>
                 `;
                 container.appendChild(item);
@@ -3699,6 +3909,70 @@ async function loadNotifications() {
         }
     } catch (e) {
         console.error('Failed to load notifications:', e);
+    }
+}
+
+function openRequestContextMenu(x, y, req) {
+    showFloatingContextMenu(x, y, [
+        {
+            label: 'View Profile',
+            icon: 'fa-regular fa-id-badge',
+            action: () => openUserProfileModal(req.sender_id)
+        },
+        {
+            label: 'Accept Request',
+            icon: 'fa-solid fa-check',
+            action: () => respondConnectRequest(req.sender_id, 'accept')
+        },
+        {
+            label: 'Delete Request',
+            icon: 'fa-solid fa-trash-can',
+            danger: true,
+            action: () => respondConnectRequest(req.sender_id, 'decline')
+        }
+    ]);
+}
+
+function openNotificationContextMenu(x, y, notif, targetProfileId) {
+    const items = [];
+    if (targetProfileId) {
+        items.push({
+            label: 'Open Profile',
+            icon: 'fa-regular fa-id-badge',
+            action: () => openUserProfileModal(targetProfileId)
+        });
+    }
+    items.push({
+        label: 'Delete Notification',
+        icon: 'fa-solid fa-trash-can',
+        danger: true,
+        action: () => deleteSingleNotification(notif.id)
+    });
+    showFloatingContextMenu(x, y, items);
+}
+
+async function deleteSingleNotification(notifId) {
+    try {
+        const res = await fetch(`/api/notifications/${encodeURIComponent(notifId)}`, { method: 'DELETE' });
+        if (res.ok) {
+            showToast('Notification deleted');
+            loadNotifications();
+        }
+    } catch (_) {
+        showToast('Failed to delete notification', true);
+    }
+}
+
+async function clearAllNotifications() {
+    if (!confirm('Delete all activity notifications?')) return;
+    try {
+        const res = await fetch('/api/notifications/clear', { method: 'POST' });
+        if (res.ok) {
+            showToast('All notifications cleared');
+            loadNotifications();
+        }
+    } catch (_) {
+        showToast('Failed to clear notifications', true);
     }
 }
 
@@ -3775,33 +4049,60 @@ async function toggleReadReceipts(enabled) {
     }
 }
 
+async function toggleShowOnline(enabled) {
+    try {
+        const res = await fetch('/api/profile/update', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ show_online: enabled })
+        });
+        const data = await res.json();
+        if (res.ok) {
+            currentUser = data.user;
+            showToast(enabled ? 'Online status visible' : 'Online status hidden');
+        }
+    } catch (_) {
+        showToast('Error updating online visibility', true);
+    }
+}
+
 async function loadBlockedUsers() {
     const container = document.getElementById('blocked-users-list');
+    const countBadge = document.getElementById('blocked-count-badge');
     if (!container) return;
+    container.innerHTML = `<p class="text-muted" style="padding: 12px 16px; font-size: 13px;"><i class="fa-solid fa-spinner fa-spin"></i> Loading blocked users...</p>`;
     try {
         const res = await fetch('/api/users/blocked');
         const data = await res.json();
-        if (!data.users || data.users.length === 0) {
+        const users = data.users || [];
+        if (countBadge) {
+            countBadge.textContent = String(users.length);
+            countBadge.classList.toggle('hidden', users.length === 0);
+        }
+        if (users.length === 0) {
             container.innerHTML = `<p class="text-muted" style="padding: 12px 16px; font-size: 13px;">No blocked users.</p>`;
             return;
         }
         container.innerHTML = '';
-        data.users.forEach(u => {
+        users.forEach(u => {
             const row = document.createElement('div');
-            row.className = 'settings-item';
+            row.className = 'settings-item clickable';
+            row.onclick = () => openUserProfileModal(u.id);
             row.innerHTML = `
-                <div style="display:flex; align-items:center; gap:10px;">
+                <div style="display:flex; align-items:center; gap:10px; min-width:0;">
                     ${renderAvatarHtml(u.avatar, 'avatar-small')}
-                    <div>
-                        <div style="font-weight:600; font-size:13.5px;">${escapeHtml(u.name)}</div>
+                    <div style="min-width:0;">
+                        <div style="font-weight:600; font-size:13.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(u.name)}</div>
                         <div style="font-size:11.5px; color:var(--text-muted);">@${escapeHtml(u.username || 'user')}</div>
                     </div>
                 </div>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="unblockUser('${u.id}')">Unblock</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation(); unblockUser('${u.id}')">Unblock</button>
             `;
             container.appendChild(row);
         });
-    } catch (_) {}
+    } catch (_) {
+        container.innerHTML = `<p class="text-muted" style="padding: 12px 16px; font-size: 13px;">Could not load blocked users.</p>`;
+    }
 }
 
 async function sendProfileQrInChat() {
@@ -4251,12 +4552,14 @@ async function openUserProfileModal(identifier) {
             if (u.connection_status === 'pending') {
                 actionsEl.innerHTML = `
                     <button class="btn btn-secondary" disabled><i class="fa-solid fa-clock"></i> Request Pending</button>
+                    <button class="btn btn-outline-danger" onclick="blockUserFromProfile('${u.id}', '${escapeAttr(u.name)}')"><i class="fa-solid fa-ban"></i> Block</button>
                 `;
             } else {
                 actionsEl.innerHTML = `
                     <button class="btn btn-primary" onclick="sendConnectRequestForUser('${u.id}')">
                         <i class="fa-solid fa-user-plus"></i> Request to Chat
                     </button>
+                    <button class="btn btn-outline-danger" onclick="blockUserFromProfile('${u.id}', '${escapeAttr(u.name)}')"><i class="fa-solid fa-ban"></i> Block</button>
                 `;
             }
         } else {
@@ -4271,6 +4574,9 @@ async function openUserProfileModal(identifier) {
                 <button class="btn btn-secondary" onclick="startCallFromProfileModal('video')">
                     <i class="fa-solid fa-video"></i> Video
                 </button>
+                <button class="btn btn-outline-danger" onclick="blockUserFromProfile('${u.id}', '${escapeAttr(u.name)}')">
+                    <i class="fa-solid fa-ban"></i> Block
+                </button>
             `;
         }
 
@@ -4278,6 +4584,11 @@ async function openUserProfileModal(identifier) {
     } catch (e) {
         showToast('Failed to load user profile', true);
     }
+}
+
+async function blockUserFromProfile(targetId, name) {
+    await blockUser(targetId, name);
+    openUserProfileModal(targetId);
 }
 
 function openChatFromProfileModal() {

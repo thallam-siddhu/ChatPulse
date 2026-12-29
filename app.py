@@ -41,9 +41,14 @@ else:
     app.config['UPLOAD_FOLDER'] = os.path.join(app.root_path, 'static', 'uploads')
     DB_PATH = os.path.join(app.root_path, 'chatapp.db')
 
-app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024  # 32 MB max
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024  # 5 GB max for long videos
+DB_MEDIA_MIRROR_MAX_BYTES = 20 * 1024 * 1024  # 20 MB max for DB BYTEA mirror
 
+app.config['MAX_CONTENT_LENGTH'] = MAX_UPLOAD_BYTES
+
+CHUNKS_FOLDER = os.path.join(app.config['UPLOAD_FOLDER'], '.chunks')
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+os.makedirs(CHUNKS_FOLDER, exist_ok=True)
 
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
 
@@ -340,6 +345,7 @@ def _init_postgres_schema(cursor):
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_private INTEGER DEFAULT 0")
     cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS read_receipts INTEGER DEFAULT 1")
+    cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS show_online INTEGER DEFAULT 1")
 
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS otps (
@@ -466,10 +472,12 @@ def _init_postgres_schema(cursor):
             body TEXT NOT NULL,
             type TEXT DEFAULT 'info',
             ref_id TEXT,
+            actor_id TEXT,
             is_read INTEGER DEFAULT 0,
             created_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
         )
     ''')
+    cursor.execute("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS actor_id TEXT")
 
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS calls (
@@ -540,6 +548,8 @@ def _init_sqlite_schema(cursor):
         cursor.execute("ALTER TABLE users ADD COLUMN is_private INTEGER DEFAULT 0")
     if 'read_receipts' not in cols:
         cursor.execute("ALTER TABLE users ADD COLUMN read_receipts INTEGER DEFAULT 1")
+    if 'show_online' not in cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN show_online INTEGER DEFAULT 1")
 
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS otps (
@@ -669,10 +679,15 @@ def _init_sqlite_schema(cursor):
             body TEXT NOT NULL,
             type TEXT DEFAULT 'info',
             ref_id TEXT,
+            actor_id TEXT,
             is_read INTEGER DEFAULT 0,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     ''')
+    cursor._cur.execute("PRAGMA table_info(notifications)")
+    notif_cols = [r['name'] for r in cursor._cur.fetchall()]
+    if 'actor_id' not in notif_cols:
+        cursor.execute("ALTER TABLE notifications ADD COLUMN actor_id TEXT")
 
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS calls (
@@ -739,17 +754,19 @@ def save_media_file(filename, content_type, data_bytes):
     file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
     with open(file_path, 'wb') as f:
         f.write(data_bytes)
-    with get_db() as conn:
-        conn.execute('''
-            INSERT INTO media_files (filename, content_type, data, size)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (filename) DO UPDATE
-            SET content_type = EXCLUDED.content_type,
-                data = EXCLUDED.data,
-                size = EXCLUDED.size
-        ''', (filename, content_type or 'application/octet-stream', data_bytes, len(data_bytes)))
-        conn.commit()
-    return len(data_bytes)
+    size = len(data_bytes)
+    if size <= DB_MEDIA_MIRROR_MAX_BYTES:
+        with get_db() as conn:
+            conn.execute('''
+                INSERT INTO media_files (filename, content_type, data, size)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (filename) DO UPDATE
+                SET content_type = EXCLUDED.content_type,
+                    data = EXCLUDED.data,
+                    size = EXCLUDED.size
+            ''', (filename, content_type or 'application/octet-stream', data_bytes, size))
+            conn.commit()
+    return size
 
 
 # -------------------------------------------------------------
@@ -1013,18 +1030,19 @@ def get_communicated_users(conn, user_id):
 
 
 def create_notification(
-    conn, target_user_id, title, body, ntype='info', ref_id=None
+    conn, target_user_id, title, body, ntype='info', ref_id=None, actor_id=None
 ):
     nid = str(uuid.uuid4())
 
     now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    resolved_actor = actor_id if actor_id is not None else (ref_id if ntype in ('request', 'request_accepted') else None)
 
     conn.execute('''
         INSERT INTO notifications
-        (id, user_id, title, body, type, ref_id, is_read, created_at)
-        VALUES (%s, %s, %s, %s, %s, %s, 0, %s)
+        (id, user_id, title, body, type, ref_id, actor_id, is_read, created_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, 0, %s)
     ''', (
-        nid, target_user_id, title, body, ntype, ref_id, now
+        nid, target_user_id, title, body, ntype, ref_id, resolved_actor, now
     ))
 
     return {
@@ -1034,6 +1052,7 @@ def create_notification(
         'body': body,
         'type': ntype,
         'ref_id': ref_id,
+        'actor_id': resolved_actor,
         'is_read': 0,
         'created_at': now
     }
@@ -1135,8 +1154,9 @@ def serve_uploaded_file(filename):
     safe_name = os.path.basename(filename)
     file_path = os.path.join(app.config['UPLOAD_FOLDER'], safe_name)
     if os.path.isfile(file_path):
-        resp = send_from_directory(app.config['UPLOAD_FOLDER'], safe_name)
+        resp = send_from_directory(app.config['UPLOAD_FOLDER'], safe_name, conditional=True)
         resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        resp.headers['Accept-Ranges'] = 'bytes'
         return resp
 
     with get_db() as conn:
@@ -1341,6 +1361,7 @@ def api_update_profile():
     status = data.get('status')
     is_private = data.get('is_private')
     read_receipts = data.get('read_receipts')
+    show_online = data.get('show_online')
 
     with get_db() as conn:
         cursor = conn.cursor()
@@ -1368,11 +1389,17 @@ def api_update_profile():
             cursor.execute('UPDATE users SET is_private = %s WHERE id = %s', (1 if is_private else 0, user_id))
         if read_receipts is not None:
             cursor.execute('UPDATE users SET read_receipts = %s WHERE id = %s', (1 if read_receipts else 0, user_id))
+        if show_online is not None:
+            show_val = 1 if show_online else 0
+            cursor.execute('UPDATE users SET show_online = %s WHERE id = %s', (show_val, user_id))
 
         conn.commit()
         user = cursor.execute('SELECT * FROM users WHERE id = %s', (user_id,)).fetchone()
         user_dict = dict(user)
 
+    if show_online is not None:
+        visible_online = bool(user_dict.get('show_online', 1) and user_dict.get('is_online'))
+        socketio.emit('user_presence_change', {'user_id': user_id, 'is_online': visible_online})
     socketio.emit('user_profile_updated', user_dict)
     return jsonify({'success': True, 'user': user_dict})
 
@@ -1599,6 +1626,127 @@ def api_upload():
     file_url = f"/static/uploads/{filename}"
     return jsonify({'success': True, 'url': file_url, 'size': file_size, 'content_type': guessed_type})
 
+# Chunked Upload API for Long Videos & Large Files (up to 5 GB, streamed to disk with low RAM)
+@app.route('/api/upload/init', methods=['POST'])
+def api_upload_init():
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    data = request.get_json() or {}
+    raw_name = (data.get('filename') or 'video.mp4').strip()
+    mime = (data.get('content_type') or '').lower()
+    try:
+        total_size = int(data.get('size') or 0)
+    except (TypeError, ValueError):
+        total_size = 0
+
+    if total_size <= 0:
+        return jsonify({'error': 'Invalid file size'}), 400
+    if total_size > MAX_UPLOAD_BYTES:
+        return jsonify({'error': 'File exceeds maximum allowed limit of 5 GB.'}), 413
+
+    ext = raw_name.rsplit('.', 1)[-1].lower() if '.' in raw_name else ''
+    if not ext or ext == 'blob':
+        guessed_ext = mimetypes.guess_extension(mime) if mime else None
+        ext = (guessed_ext or '.mp4').lstrip('.')
+    ext = re.sub(r'[^a-z0-9]', '', ext)[:10] or 'bin'
+
+    upload_id = uuid.uuid4().hex
+    final_filename = f"{uuid.uuid4().hex}.{ext}"
+    meta = {
+        'upload_id': upload_id,
+        'user_id': user_id,
+        'final_filename': final_filename,
+        'content_type': mime or mimetypes.guess_type(final_filename)[0] or 'application/octet-stream',
+        'total_size': total_size,
+        'received_bytes': 0,
+    }
+    os.makedirs(CHUNKS_FOLDER, exist_ok=True)
+    with open(os.path.join(CHUNKS_FOLDER, f"{upload_id}.json"), 'w', encoding='utf-8') as mf:
+        json.dump(meta, mf)
+    with open(os.path.join(CHUNKS_FOLDER, f"{upload_id}.part"), 'wb'):
+        pass
+
+    return jsonify({'success': True, 'upload_id': upload_id, 'chunk_size': 5 * 1024 * 1024})
+
+@app.route('/api/upload/chunk', methods=['POST'])
+def api_upload_chunk():
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    upload_id = re.sub(r'[^a-f0-9]', '', (request.form.get('upload_id') or '').lower())
+    if not upload_id or 'chunk' not in request.files:
+        return jsonify({'error': 'Missing chunk data'}), 400
+
+    meta_path = os.path.join(CHUNKS_FOLDER, f"{upload_id}.json")
+    part_path = os.path.join(CHUNKS_FOLDER, f"{upload_id}.part")
+    if not os.path.isfile(meta_path) or not os.path.isfile(part_path):
+        return jsonify({'error': 'Upload session expired or not found'}), 404
+
+    with open(meta_path, 'r', encoding='utf-8') as mf:
+        meta = json.load(mf)
+    if meta.get('user_id') != user_id:
+        return jsonify({'error': 'Forbidden'}), 403
+
+    chunk_file = request.files['chunk']
+    bytes_written = 0
+    with open(part_path, 'ab') as pf:
+        while True:
+            buf = chunk_file.stream.read(1024 * 1024)
+            if not buf:
+                break
+            bytes_written += len(buf)
+            if meta['received_bytes'] + bytes_written > MAX_UPLOAD_BYTES:
+                return jsonify({'error': 'File exceeds maximum allowed limit of 5 GB.'}), 413
+            pf.write(buf)
+
+    meta['received_bytes'] += bytes_written
+    with open(meta_path, 'w', encoding='utf-8') as mf:
+        json.dump(meta, mf)
+
+    return jsonify({'success': True, 'received_bytes': meta['received_bytes']})
+
+@app.route('/api/upload/complete', methods=['POST'])
+def api_upload_complete():
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    data = request.get_json() or {}
+    upload_id = re.sub(r'[^a-f0-9]', '', (data.get('upload_id') or '').lower())
+    meta_path = os.path.join(CHUNKS_FOLDER, f"{upload_id}.json")
+    part_path = os.path.join(CHUNKS_FOLDER, f"{upload_id}.part")
+    if not upload_id or not os.path.isfile(meta_path) or not os.path.isfile(part_path):
+        return jsonify({'error': 'Upload session not found'}), 404
+
+    with open(meta_path, 'r', encoding='utf-8') as mf:
+        meta = json.load(mf)
+    if meta.get('user_id') != user_id:
+        return jsonify({'error': 'Forbidden'}), 403
+
+    final_filename = meta['final_filename']
+    final_path = os.path.join(app.config['UPLOAD_FOLDER'], final_filename)
+    os.replace(part_path, final_path)
+    try:
+        os.remove(meta_path)
+    except Exception:
+        pass
+
+    final_size = os.path.getsize(final_path)
+    content_type = meta.get('content_type') or 'application/octet-stream'
+    if final_size <= DB_MEDIA_MIRROR_MAX_BYTES:
+        with open(final_path, 'rb') as f:
+            save_media_file(final_filename, content_type, f.read())
+
+    return jsonify({
+        'success': True,
+        'url': f"/static/uploads/{final_filename}",
+        'size': final_size,
+        'content_type': content_type
+    })
+
 # Bulk Delete Selected Messages
 @app.route('/api/messages/bulk-delete', methods=['POST'])
 def api_bulk_delete_messages():
@@ -1764,7 +1912,9 @@ def api_get_user_profile(identifier):
 
     with get_db() as conn:
         user = conn.execute('''
-            SELECT id, email, username, name, avatar, about, is_private, status, is_online, read_receipts, created_at
+            SELECT id, email, username, name, avatar, about, is_private, status,
+                   CASE WHEN COALESCE(show_online, 1) = 1 THEN is_online ELSE 0 END AS is_online,
+                   read_receipts, COALESCE(show_online, 1) AS show_online, created_at
             FROM users
             WHERE id = %s OR LOWER(username) = %s
         ''', (clean_id, clean_id.lower())).fetchone()
@@ -1972,9 +2122,11 @@ def api_get_notifications():
         ''', (user_id,)).fetchall()
 
         notif_rows = conn.execute('''
-            SELECT * FROM notifications
-            WHERE user_id = %s
-            ORDER BY created_at DESC
+            SELECT n.*, au.name AS actor_name, au.avatar AS actor_avatar, au.username AS actor_username
+            FROM notifications n
+            LEFT JOIN users au ON au.id = COALESCE(n.actor_id, CASE WHEN n.type IN ('request', 'request_accepted') THEN n.ref_id ELSE NULL END)
+            WHERE n.user_id = %s
+            ORDER BY n.created_at DESC
             LIMIT 50
         ''', (user_id,)).fetchall()
 
@@ -1995,6 +2147,28 @@ def api_mark_notifications_read():
 
     with get_db() as conn:
         conn.execute('UPDATE notifications SET is_read = 1 WHERE user_id = %s', (user_id,))
+        conn.commit()
+    return jsonify({'success': True})
+
+@app.route('/api/notifications/<notif_id>', methods=['DELETE'])
+def api_delete_notification(notif_id):
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    with get_db() as conn:
+        conn.execute('DELETE FROM notifications WHERE id = %s AND user_id = %s', (notif_id, user_id))
+        conn.commit()
+    return jsonify({'success': True})
+
+@app.route('/api/notifications/clear', methods=['POST'])
+def api_clear_notifications():
+    user_id = session.get('user_id')
+    if not user_id:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    with get_db() as conn:
+        conn.execute('DELETE FROM notifications WHERE user_id = %s', (user_id,))
         conn.commit()
     return jsonify({'success': True})
 
@@ -2046,7 +2220,7 @@ def api_create_group():
                 conn, uid,
                 'Added to Group',
                 f"{admin_user['name']} added you to group \"{name}\".",
-                'group_added', group_id
+                'group_added', group_id, actor_id=user_id
             )
             notifs_to_emit.append((uid, n))
 
@@ -2164,7 +2338,7 @@ def api_add_group_members(group_id):
                         conn, uid,
                         'Added to Group',
                         f"{admin_user['name']} added you to group \"{group['name']}\".",
-                        'group_added', group_id
+                        'group_added', group_id, actor_id=user_id
                     )
                     notifs.append((uid, n))
         conn.commit()
@@ -2301,7 +2475,9 @@ def api_get_chats():
             users_map = {
                 u['id']: dict(u)
                 for u in conn.execute(f'''
-                    SELECT id, email, username, name, avatar, about, is_private, status, is_online, read_receipts
+                    SELECT id, email, username, name, avatar, about, is_private, status,
+                           CASE WHEN COALESCE(show_online, 1) = 1 THEN is_online ELSE 0 END AS is_online,
+                           read_receipts
                     FROM users WHERE id IN ({ph})
                 ''', tuple(peer_ids)).fetchall()
             }
@@ -2643,11 +2819,13 @@ def handle_join(data):
         with get_db() as conn:
             conn.execute('UPDATE users SET is_online = 1 WHERE id = %s', (user_id,))
             conn.commit()
+            u_row = conn.execute('SELECT COALESCE(show_online, 1) AS show_online FROM users WHERE id = %s', (user_id,)).fetchone()
             g_rows = conn.execute('SELECT group_id FROM group_members WHERE user_id = %s', (user_id,)).fetchall()
             for gr in g_rows:
                 join_room(f"group_{gr['group_id']}")
 
-        emit('user_presence_change', {'user_id': user_id, 'is_online': True}, broadcast=True)
+        visible_online = bool(u_row['show_online']) if u_row else True
+        emit('user_presence_change', {'user_id': user_id, 'is_online': visible_online}, broadcast=True)
 
 @socketio.on('disconnect')
 def handle_disconnect():
@@ -3020,6 +3198,11 @@ def handle_reaction(data):
         msg = conn.execute('SELECT * FROM messages WHERE id = %s', (msg_id,)).fetchone()
         if not msg:
             return
+        if not msg['group_id']:
+            peer_id = msg['receiver_id'] if msg['sender_id'] == user_id else msg['sender_id']
+            allowed, _ = can_communicate(conn, user_id, peer_id)
+            if not allowed:
+                return
         reactions = json.loads(msg['reactions'] or '{}')
         if reactions.get(user_id) == emoji:
             reactions.pop(user_id, None)
